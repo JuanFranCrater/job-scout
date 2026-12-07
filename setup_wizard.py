@@ -3,7 +3,7 @@
 
 Ingests the user's CV (.pdf, .txt, .md), captures location and work-model preferences
 (remote / hybrid / on-site / freelance), optionally extracts target roles & skills with
-your Free-Tier Gemini key, and generates `profile.json` + `ANTIGRAVITY.md`.
+your Free-Tier Gemini key, and generates `profile.json` + `ANTIGRAVITY.local.md` (both gitignored).
 
 Usage:
     python setup_wizard.py          # interactive setup
@@ -11,18 +11,18 @@ Usage:
 """
 
 import argparse
-import json
 import shutil
 import sys
 from pathlib import Path
 from typing import Dict, List, Optional
 
 from config import ROOT, PROFILE_FILE, extract_cv_text
+from utils import atomic_write_json, atomic_write_text
 
 CV_DIR = ROOT / "cv"
 LOCAL_COMPANIES_FILE = ROOT / "local_companies.json"
 LOCAL_COMPANIES_EXAMPLE = ROOT / "local_companies.example.json"
-ANTIGRAVITY_FILE = ROOT / "ANTIGRAVITY.md"
+ANTIGRAVITY_FILE = ROOT / "ANTIGRAVITY.local.md"  # the tracked ANTIGRAVITY.md stays a generic template
 
 
 def _ask(prompt: str, default: str = "") -> str:
@@ -135,7 +135,7 @@ def _try_ai_cv_extraction(cv_text: str) -> Optional[Dict]:
 
 
 def _write_antigravity_md(profile: Dict):
-    """Generates a personalized ANTIGRAVITY.md context file from profile.json."""
+    """Generates a personalized ANTIGRAVITY.local.md context file from profile.json."""
     cand = profile["candidate"]
     loc = profile["location"]
     wm = profile["work_model"]
@@ -192,7 +192,7 @@ def _write_antigravity_md(profile: Dict):
 - **Permanent Skip List (Former Employers):**
 {emp_lines}
 """
-    ANTIGRAVITY_FILE.write_text(md, encoding="utf-8")
+    atomic_write_text(ANTIGRAVITY_FILE, md)
 
 
 def run_check():
@@ -386,7 +386,7 @@ def main():
         },
     }
 
-    PROFILE_FILE.write_text(json.dumps(profile, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    atomic_write_json(PROFILE_FILE, profile, backup=True)
     _write_antigravity_md(profile)
     if enable_local and not LOCAL_COMPANIES_FILE.exists() and LOCAL_COMPANIES_EXAMPLE.exists():
         shutil.copy2(LOCAL_COMPANIES_EXAMPLE, LOCAL_COMPANIES_FILE)

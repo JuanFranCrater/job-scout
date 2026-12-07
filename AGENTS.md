@@ -10,7 +10,7 @@ If the user asks you to set up, personalize, or configure this project for them:
 
 ## Verification Commands
 - Readiness check: `python setup_wizard.py --check`
-- Syntax check: `python -m py_compile config.py setup_wizard.py job_scout.py search_jobs.py verify_jobs.py ai_review.py local_jobs.py parttime_jobs.py taxonomy.py sync_inbox.py apply_fit.py`
+- Syntax check: `python -m py_compile config.py setup_wizard.py job_scout.py search_jobs.py verify_jobs.py ai_review.py local_jobs.py parttime_jobs.py taxonomy.py sync_inbox.py apply_fit.py utils.py`
 - Full scan: `python job_scout.py && python apply_fit.py`
 - Re-run AI review only: `python ai_review.py`
 

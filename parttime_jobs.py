@@ -14,13 +14,13 @@ import random
 import re
 import sys
 import time
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import requests
 from bs4 import BeautifulSoup
 
-from config import ROOT, get_blocked_towns, get_city_terms, load_profile
+from config import get_blocked_towns, get_city_terms, load_profile
+from utils import atomic_write_text, load_json_safe
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -235,11 +235,20 @@ if __name__ == "__main__":
 
     if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    m = re.match(r"window\.JOB_SCOUT_DATA = (.*);\s*$", DATA_JS_FILE.read_text(encoding="utf-8"), re.S) if DATA_JS_FILE.exists() else None
-    data = json.loads(m.group(1)) if m else {"generated_at": None, "tracker": [], "jobs": []}
-    tracker = json.loads(Path(TRACKER_FILE).read_text(encoding="utf-8")) if Path(TRACKER_FILE).exists() else {}
+    data = {"generated_at": None, "tracker": [], "jobs": []}
+    if DATA_JS_FILE.exists():
+        m = re.match(r"window\.JOB_SCOUT_DATA = (.*);\s*$", DATA_JS_FILE.read_text(encoding="utf-8-sig"), re.S)
+        if m:
+            try:
+                data = json.loads(m.group(1))
+            except json.JSONDecodeError:
+                print("[PartTime] data.js is unreadable; run job_scout.py first. Nothing written.")
+                sys.exit(1)
+    tracker = load_json_safe(TRACKER_FILE, {})
+    if not isinstance(tracker, dict):
+        tracker = {}
     jobs = run_parttime(tracker)
     data["parttime_jobs"] = jobs
     data["parttime_generated_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-    DATA_JS_FILE.write_text("window.JOB_SCOUT_DATA = " + json.dumps(data, indent=2, ensure_ascii=False) + ";\n", encoding="utf-8")
+    atomic_write_text(DATA_JS_FILE, "window.JOB_SCOUT_DATA = " + json.dumps(data, indent=2, ensure_ascii=False) + ";\n")
     print(f"[PartTime] Done: {len(jobs)} offers written to data.js")

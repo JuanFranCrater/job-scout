@@ -26,16 +26,17 @@ Standalone usage (re-reviews existing data.js without re-scraping):
 """
 
 import datetime
+import hashlib
 import json
 import os
 import re
 import time
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import requests
 
 from config import ROOT, get_candidate_profile_text, load_profile
+from utils import atomic_write_json, atomic_write_text, load_json_safe
 
 ENV_FILE = ROOT / ".env"
 AI_CACHE_FILE = ROOT / "ai_cache.json"
@@ -66,7 +67,7 @@ def _load_env_file():
     if not ENV_FILE.exists():
         return
     try:
-        for raw in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        for raw in ENV_FILE.read_text(encoding="utf-8-sig").splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
@@ -75,8 +76,8 @@ def _load_env_file():
             v = v.strip().strip('"').strip("'")
             if k and k not in os.environ:
                 os.environ[k] = v
-    except Exception:
-        pass
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"[AI] Could not read .env ({type(e).__name__}); AI disabled for this run.")
 
 
 def get_api_config() -> Tuple[Optional[str], str]:
@@ -98,47 +99,74 @@ def get_api_config() -> Tuple[Optional[str], str]:
 
 
 def _load_usage() -> Dict:
+    """Loads today's usage. A corrupt/unreadable usage file is treated as 'cap reached' (fail closed)."""
     today = datetime.date.today().isoformat()
     if AI_USAGE_FILE.exists():
         try:
-            data = json.loads(AI_USAGE_FILE.read_text(encoding="utf-8"))
+            data = json.loads(AI_USAGE_FILE.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("not an object")
             if data.get("date") == today:
+                data["requests"] = int(data.get("requests", 0))
                 return data
-        except Exception:
-            pass
+        except (OSError, ValueError, TypeError):
+            return {"date": today, "requests": MAX_DAILY_REQUESTS, "halted": "usage file unreadable (fail-closed)"}
     return {"date": today, "requests": 0}
 
 
-def _save_usage(usage: Dict):
+def _save_usage(usage: Dict) -> bool:
     try:
-        AI_USAGE_FILE.write_text(json.dumps(usage, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+        atomic_write_json(AI_USAGE_FILE, usage, indent=2)
+        return True
+    except OSError as e:
+        print(f"[AI Guardrail] Could not persist usage counter ({type(e).__name__}); halting AI calls.")
+        return False
 
 
 def remaining_daily_budget() -> int:
     usage = _load_usage()
+    if usage.get("halted"):
+        return 0
     return max(0, MAX_DAILY_REQUESTS - int(usage.get("requests", 0)))
 
 
-def _load_cache() -> Dict[str, Dict]:
-    if not AI_CACHE_FILE.exists():
-        return {"jobs": {}, "emails": {}}
-    try:
-        data = json.loads(AI_CACHE_FILE.read_text(encoding="utf-8"))
-        cutoff = (datetime.date.today() - datetime.timedelta(days=45)).isoformat()
-        jobs = {k: v for k, v in (data.get("jobs") or {}).items() if isinstance(v, dict) and v.get("cached_at", "") >= cutoff}
-        emails = {k: v for k, v in (data.get("emails") or {}).items() if isinstance(v, dict) and v.get("cached_at", "") >= cutoff}
-        return {"jobs": jobs, "emails": emails}
-    except Exception:
-        return {"jobs": {}, "emails": {}}
+def _profile_hash(profile: Optional[Dict] = None) -> str:
+    """Fingerprint of the profile text sent to the model; cached verdicts are invalidated when it changes."""
+    p = profile or load_profile()
+    return hashlib.sha256(get_candidate_profile_text(p).encode("utf-8")).hexdigest()[:16]
 
 
-def _save_cache(cache: Dict[str, Dict]):
+def _load_cache(profile: Optional[Dict] = None) -> Dict[str, Dict]:
+    empty = {"jobs": {}, "emails": {}}
+    data = load_json_safe(AI_CACHE_FILE, None)
+    if not isinstance(data, dict):
+        return empty
+    if data.get("profile_hash") != _profile_hash(profile):
+        return empty
+    cutoff = (datetime.date.today() - datetime.timedelta(days=45)).isoformat()
+    jobs = {k: v for k, v in (data.get("jobs") or {}).items() if isinstance(v, dict) and v.get("cached_at", "") >= cutoff}
+    emails = {k: v for k, v in (data.get("emails") or {}).items() if isinstance(v, dict) and v.get("cached_at", "") >= cutoff}
+    return {"jobs": jobs, "emails": emails}
+
+
+def _save_cache(cache: Dict[str, Dict], profile: Optional[Dict] = None):
     try:
-        AI_CACHE_FILE.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
-    except Exception as e:
-        print(f"[AI Cache] warning: {e}")
+        atomic_write_json(AI_CACHE_FILE, {**cache, "profile_hash": _profile_hash(profile)}, indent=2, ensure_ascii=False)
+    except OSError as e:
+        print(f"[AI Cache] warning: {type(e).__name__}")
+
+
+def _index_by_id(result: list) -> Dict[int, Dict]:
+    """Maps model output items by integer id, ignoring malformed items."""
+    out: Dict[int, Dict] = {}
+    for item in result:
+        if not isinstance(item, dict):
+            continue
+        try:
+            out[int(item["id"])] = item
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
 
 
 def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]:
@@ -148,10 +176,21 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
         return None
 
     usage = _load_usage()
+    if usage.get("halted"):
+        _HALTED_REASON = str(usage["halted"])
+        print(f"[AI Guardrail] AI halted for today: {_HALTED_REASON}. Rule-based results kept.")
+        return None
     if usage["requests"] >= MAX_DAILY_REQUESTS:
         _HALTED_REASON = f"Local free-tier daily cap reached ({usage['requests']}/{MAX_DAILY_REQUESTS} requests today)"
         print(f"[AI Guardrail] {_HALTED_REASON}. Stopping AI calls for today (rule-based results kept).")
         return None
+
+    def _halt(reason: str):
+        global _HALTED_REASON
+        _HALTED_REASON = reason
+        usage["halted"] = reason
+        _save_usage(usage)
+        print(f"[AI Guardrail] {reason}. Halting AI calls for today - zero cost guaranteed.")
 
     elapsed = time.time() - _LAST_CALL_TS
     if _LAST_CALL_TS > 0 and elapsed < MIN_SECONDS_BETWEEN_CALLS:
@@ -165,33 +204,35 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
             "responseMimeType": "application/json",
         },
     }
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
 
     for try_model in models_to_try:
+        # Count (and persist) BEFORE sending, so a crash or timeout can never undercount
+        usage["requests"] += 1
+        if usage["requests"] > MAX_DAILY_REQUESTS or not _save_usage(usage):
+            _halt("Local free-tier daily cap reached or usage counter not writable")
+            return None
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{try_model}:generateContent"
         try:
             _LAST_CALL_TS = time.time()
-            r = requests.post(url, params={"key": api_key}, json=payload, timeout=45)
+            r = requests.post(url, headers=headers, json=payload, timeout=45)
         except requests.RequestException as e:
-            print(f"[AI] Network error: {e}. Skipping batch.")
+            print(f"[AI] Network error ({type(e).__name__}). Skipping batch.")
             return None
 
         if r.status_code == 404:
             continue
 
-        usage["requests"] += 1
-        _save_usage(usage)
-
-        if r.status_code in (401, 403, 429):
+        if r.status_code in (400, 401, 403, 429):
             body_low = r.text.lower()
             if r.status_code == 429 or any(k in body_low for k in ("quota", "resource_exhausted", "billing", "rate", "limit")):
-                _HALTED_REASON = f"Free-tier quota/limit reached (HTTP {r.status_code})"
+                _halt(f"Free-tier quota/limit reached (HTTP {r.status_code})")
             else:
-                _HALTED_REASON = f"API key rejected or permission error (HTTP {r.status_code})"
-            print(f"[AI Guardrail] {_HALTED_REASON}. Halting AI calls immediately — zero cost guaranteed.")
+                _halt(f"API key rejected or request/permission error (HTTP {r.status_code})")
             return None
 
         if r.status_code != 200:
-            print(f"[AI] Unexpected HTTP {r.status_code}: {r.text[:180]}. Skipping batch.")
+            print(f"[AI] Unexpected HTTP {r.status_code}. Skipping batch.")
             return None
 
         try:
@@ -199,8 +240,8 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
             text = data["candidates"][0]["content"]["parts"][0]["text"]
             text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
             return json.loads(text)
-        except Exception as e:
-            print(f"[AI] JSON parse error: {e}. Skipping batch.")
+        except (ValueError, KeyError, IndexError, TypeError) as e:
+            print(f"[AI] JSON parse error ({type(e).__name__}). Skipping batch.")
             return None
 
     _HALTED_REASON = "No whitelisted free-tier Gemini model responded"
@@ -253,7 +294,10 @@ def _apply_job_ai_verdict(job: Dict, verdict: Dict, allow_freelance: bool = Fals
         job["fit_summary"] = f"⚠️ DISQUALIFIED (AI detected Freelance/B2B): {ai_summary or job.get('fit_summary', '')}"
         return
 
-    base_score = float(job.get("match_score", 5.0))
+    # Keep the rule-based score so re-applying a verdict (cache, re-runs) never compounds the blend
+    if "rule_score" not in job:
+        job["rule_score"] = float(job.get("match_score", 5.0))
+    base_score = float(job["rule_score"])
     if ai_score is not None:
         new_score = round(0.65 * ai_score + 0.35 * base_score, 1)
     else:
@@ -305,7 +349,6 @@ def build_job_review_prompt(items_payload: List[Dict], profile: Optional[Dict] =
 
 def review_jobs_with_ai(jobs: List[Dict], max_batches: int = 8) -> int:
     """Enriches verified jobs with free-tier Gemini AI checks (location eligibility, language, freelance, fit)."""
-    global _HALTED_REASON
     profile = load_profile()
     allow_freelance = bool((profile.get("work_model") or {}).get("allow_freelance", False))
     cache = _load_cache()
@@ -367,7 +410,7 @@ def review_jobs_with_ai(jobs: List[Dict], max_batches: int = 8) -> int:
         if not isinstance(result, list):
             continue
 
-        by_id = {int(item["id"]): item for item in result if isinstance(item, dict) and "id" in item}
+        by_id = _index_by_id(result)
         for idx, j in enumerate(batch):
             verdict = by_id.get(idx)
             if not verdict:
@@ -410,7 +453,6 @@ def review_gmail_messages_with_ai(
     recent_days: int = 30,
 ) -> int:
     """Classifies recent uncached Gmail messages using free-tier Gemini."""
-    global _HALTED_REASON
     profile = load_profile()
     cand_name = ((profile.get("candidate") or {}).get("name") or "the candidate").strip()
     cache = _load_cache()
@@ -467,7 +509,7 @@ def review_gmail_messages_with_ai(
             if not isinstance(result, list):
                 continue
 
-            by_id = {int(item["id"]): item for item in result if isinstance(item, dict) and "id" in item}
+            by_id = _index_by_id(result)
             for idx, (mid, m) in enumerate(batch):
                 verdict = by_id.get(idx)
                 if not verdict:
@@ -553,19 +595,19 @@ if __name__ == "__main__":
         raise SystemExit(0)
 
     if TRACKER_FILE.exists():
-        tracker = json.loads(TRACKER_FILE.read_text(encoding="utf-8"))
+        tracker = load_json_safe(TRACKER_FILE, {})
         msg_cache = _load_gmail_msg_cache()
         if msg_cache:
             review_gmail_messages_with_ai(
                 msg_cache, tracker, normalize_company_key, resolve_tracker_key,
                 set(PRE_SEEDED_COMPANIES.keys()), IGNORED_COMPANY_KEYS,
             )
-            TRACKER_FILE.write_text(json.dumps(tracker, indent=2, ensure_ascii=False), encoding="utf-8")
+            atomic_write_json(TRACKER_FILE, tracker, backup=True, indent=2, ensure_ascii=False)
     else:
         tracker = {}
 
     if DATA_JS_FILE.exists():
-        raw = DATA_JS_FILE.read_text(encoding="utf-8")
+        raw = DATA_JS_FILE.read_text(encoding="utf-8-sig")
         m = re.match(r"window\.JOB_SCOUT_DATA = (.*);\s*$", raw, re.S)
         if m:
             data = json.loads(m.group(1))
@@ -573,9 +615,9 @@ if __name__ == "__main__":
             review_jobs_with_ai(data.get("local_jobs", []), max_batches=2)
             if tracker:
                 data["tracker"] = list(tracker.values())
-            DATA_JS_FILE.write_text(
+            atomic_write_text(
+                DATA_JS_FILE,
                 "window.JOB_SCOUT_DATA = " + json.dumps(data, indent=2, ensure_ascii=False) + ";\n",
-                encoding="utf-8",
             )
             generate_daily_report(tracker, data.get("jobs", []))
             print("[AI Review] Updated data.js and daily_jobs.md.")

@@ -8,6 +8,8 @@ import json
 import re
 from pathlib import Path
 
+from utils import atomic_write_json, atomic_write_text, load_json_safe
+
 ROOT = Path(__file__).resolve().parent
 RATINGS = ROOT / "fit_ratings.json"
 TRACKER = ROOT / "tracker.json"
@@ -18,25 +20,25 @@ def main():
     if not RATINGS.exists() or not TRACKER.exists():
         print("[Fit] fit_ratings.json or tracker.json missing, skipping.")
         return
-    ratings = json.loads(RATINGS.read_text(encoding="utf-8"))
-    tracker = json.loads(TRACKER.read_text(encoding="utf-8"))
+    ratings = load_json_safe(RATINGS, {})
+    tracker = load_json_safe(TRACKER, {})
+    if not isinstance(ratings, dict) or not isinstance(tracker, dict) or not tracker:
+        print("[Fit] fit_ratings.json or tracker.json unreadable/empty, skipping (nothing overwritten).")
+        return
 
     n = 0
     for key, rating in ratings.items():
         if key in tracker:
             tracker[key].update(rating)
             n += 1
-    TRACKER.write_text(json.dumps(tracker, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(TRACKER, tracker, backup=True, indent=2, ensure_ascii=False)
 
     if DATA_JS.exists():
-        m = re.match(r"window\.JOB_SCOUT_DATA = (.*);\s*$", DATA_JS.read_text(encoding="utf-8"), re.S)
+        m = re.match(r"window\.JOB_SCOUT_DATA = (.*);\s*$", DATA_JS.read_text(encoding="utf-8-sig"), re.S)
         if m:
             data = json.loads(m.group(1))
             data["tracker"] = list(tracker.values())
-            DATA_JS.write_text(
-                "window.JOB_SCOUT_DATA = " + json.dumps(data, indent=2, ensure_ascii=False) + ";\n",
-                encoding="utf-8",
-            )
+            atomic_write_text(DATA_JS, "window.JOB_SCOUT_DATA = " + json.dumps(data, indent=2, ensure_ascii=False) + ";\n")
     print(f"[Fit] Applied {n} fit ratings.")
 
 

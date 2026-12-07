@@ -361,7 +361,6 @@ function categoryBadge(cat) {
   return `<span class="badge ${cls}">${esc(cat)}</span>`;
 }
 
-const ALL_TAGS = ["Android","iOS","Cross-platform","AI","Backend","Full-stack","QA","DevOps","Product","Solutions","GameDev"];
 function tagBadges(j) { return (j.tags || []).map(t => `<span class="badge tag-field">${esc(t)}</span>`).join(""); }
 function levelBadge(j) { const l = j.level || "Unknown"; return `<span class="badge lvl-${esc(l)}" title="Seniority detected from title/description">${esc(l)}</span>`; }
 function freelanceBadge(freelance) { return freelance ? `<span class="badge tag-freelance" title="Freelance / Contractor role">⚠️ Freelance</span>` : ""; }
@@ -402,9 +401,9 @@ function countryBadges(j) {
   }).join("");
 }
 
-const TRIAGE_KEY = "job_scout_triage_v1";
+const TRIAGE_KEY = "job_scout_triage_v1:" + location.pathname;
 let triage = {};
-try { triage = JSON.parse(localStorage.getItem(TRIAGE_KEY) || "{}"); } catch { triage = {}; }
+try { triage = JSON.parse(localStorage.getItem(TRIAGE_KEY) || localStorage.getItem("job_scout_triage_v1") || "{}"); } catch { triage = {}; }
 function saveTriage() { try { localStorage.setItem(TRIAGE_KEY, JSON.stringify(triage)); } catch {} }
 function jobId(j) { return j.final_url || j.url || `${j.company}|${j.title}`; }
 function getTriage(j) { return triage[jobId(j)] || ""; }

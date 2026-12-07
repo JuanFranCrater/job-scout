@@ -22,7 +22,8 @@ gmail_msg_cache.json
 ai_cache.json
 ai_usage.json
 seen_urls.json
-
+*.bak
+ANTIGRAVITY.local.md
 # --- Python ---
 __pycache__/
 *.py[cod]

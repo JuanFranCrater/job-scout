@@ -71,7 +71,7 @@ The wizard will ask you for:
    - *Bonus:* If you set up your Free-Tier Gemini key first (Step 4 below), the wizard can **auto-extract** your roles, skills, languages, and former employers directly from your CV in 1 free API call!
 5. **Optional features**: Gmail sync, Local City tab, and optional Part-Time tab.
 
-This generates `profile.json` (gitignored) and updates `ANTIGRAVITY.md`. You can re-run `python setup_wizard.py` or edit `profile.json` manually anytime.
+This generates `profile.json` and `ANTIGRAVITY.local.md` (both gitignored; the tracked `ANTIGRAVITY.md` stays a generic template). You can re-run `python setup_wizard.py` or edit `profile.json` manually anytime.
 
 ---
 

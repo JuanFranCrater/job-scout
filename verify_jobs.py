@@ -3,9 +3,7 @@
 
 import datetime
 import difflib
-import json
 import re
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import requests
@@ -24,27 +22,33 @@ from job_scout import (
     live_gmail_company_check,
     verify_job_posting_with_playwright,
 )
-from taxonomy import annotate
+from taxonomy import annotate, is_tech_profile
+from utils import any_word_in, atomic_write_json, guess_language, load_json_safe, normalize_url, word_in
 
-FUZZY_THRESHOLD = 0.85
+FUZZY_THRESHOLD = 0.90
 SEEN_URLS_FILE = ROOT / "seen_urls.json"
 
+# Freelance wording that is decisive anywhere (title, location, description)
 FREELANCE_PATTERNS = re.compile(
-    r"\b(?:freelance|freelancer|autónomo|autonomo|b2b\s+contract|contractor\s+role|"
-    r"independent\s+contractor|contrato\s+mercantil|por\s+cuenta\s+propia|c2c|1099|commission-based)\b",
+    r"\b(?:freelancer\s+(?:needed|wanted|position|role)|freelance\s+(?:role|position|contract|basis|opportunity|project|consultant)|"
+    r"this\s+is\s+a\s+freelance|autónomo|autonomo|b2b\s+contract|contractor\s+role|"
+    r"independent\s+contractor|contrato\s+mercantil|por\s+cuenta\s+propia|c2c|1099|"
+    r"commission-only|commission\s+only)\b",
     re.IGNORECASE,
 )
+# Bare "freelance"/"contractor" only counts when it is part of the title or location
+FREELANCE_TITLE_PATTERNS = re.compile(r"\b(?:freelance|freelancer|contractor|autónomo|autonomo)\b|\(contract\)", re.IGNORECASE)
 FREELANCE_SOURCES = {"freelancermap", "toptal", "malt"}
 FREELANCE_COMPANIES = {"lemon.io", "toptal", "freelancermap b2b", "turing", "gun.io"}
 
 COUNTRY_RULES = [
     ("ES", "Spain", "🇪🇸", r"\b(?:spain|españa|málaga|malaga|madrid|barcelona|valencia|sevilla|seville|bilbao|zaragoza|granada|andalusia|andalucía|catalonia|cataluña)\b"),
     ("NL", "Netherlands", "🇳🇱", r"\b(?:netherlands|holanda|amsterdam|utrecht|rotterdam|eindhoven|den haag|hague)\b|arbeitnow\.nl"),
-    ("DE", "Germany", "🇩🇪", r"\b(?:germany|alemania|berlin|munich|münchen|hamburg|frankfurt|cologne|köln)\b"),
+    ("DE", "Germany", "🇩🇪", r"\b(?:germany|alemania|deutschland|berlin|munich|münchen|hamburg|frankfurt|cologne|köln)\b"),
     ("GB", "UK", "🇬🇧", r"\b(?:united kingdom|uk|reino unido|england|london|manchester|edinburgh|bristol)\b"),
     ("FR", "France", "🇫🇷", r"\b(?:france|francia|paris|lyon|toulouse)\b"),
-    ("PT", "Portugal", "🇵🇹", r"\b(?:portugal|lisbon|lisboa|porto)\b"),
-    ("PL", "Poland", "🇵🇱", r"\b(?:poland|polonia|warsaw|krakow|wroclaw|pol\s*\(remote\))\b"),
+    ("PT", "Portugal", "🇵🇹", r"\b(?:portugal|lisbon|lisboa|porto|oeiras|cascais|braga|coimbra|faro)\b"),
+    ("PL", "Poland", "🇵🇱", r"\b(?:poland|polonia|warsaw|krakow|wroclaw)\b"),
     ("IE", "Ireland", "🇮🇪", r"\b(?:ireland|irlanda|dublin)\b"),
     ("IT", "Italy", "🇮🇹", r"\b(?:italy|italia|milan|milano|rome|roma)\b"),
     ("SE", "Sweden", "🇸🇪", r"\b(?:sweden|suecia|stockholm|gothenburg)\b"),
@@ -57,7 +61,30 @@ COUNTRY_RULES = [
     ("US", "USA", "🇺🇸", r"\b(?:united states|usa|san francisco|new york|seattle|boston|austin|chicago|los angeles)\b"),
     ("CA", "Canada", "🇨🇦", r"\b(?:canada|toronto|vancouver|montreal)\b"),
     ("AU", "Australia", "🇦🇺", r"\b(?:australia|sydney|melbourne)\b"),
+    ("BR", "Brazil", "🇧🇷", r"\b(?:brazil|brasil|são paulo|sao paulo|rio de janeiro)\b"),
+    ("MX", "Mexico", "🇲🇽", r"\b(?:mexico|méxico|ciudad de méxico|guadalajara|monterrey)\b"),
+    ("IN", "India", "🇮🇳", r"\b(?:india|bangalore|bengaluru|mumbai|hyderabad|pune)\b"),
 ]
+
+# Language aliases (native names and common variants) -> canonical English name
+LANGUAGE_ALIASES = {
+    "español": "spanish", "espanol": "spanish", "castellano": "spanish", "es": "spanish",
+    "português": "portuguese", "portugues": "portuguese", "pt": "portuguese",
+    "inglés": "english", "ingles": "english", "inglês": "english", "en": "english",
+    "deutsch": "german", "alemán": "german", "aleman": "german", "de": "german",
+    "français": "french", "francais": "french", "francés": "french", "frances": "french", "fr": "french",
+    "italiano": "italian", "it": "italian", "nederlands": "dutch", "polski": "polish",
+}
+
+
+def normalize_languages(raw_languages) -> set:
+    """'Spanish (native)', 'Português', 'EN' -> {'spanish', 'portuguese', 'english'}."""
+    out = set()
+    for item in raw_languages or []:
+        word = re.split(r"[\s(,;:/-]+", str(item).strip().lower(), maxsplit=1)[0]
+        if word:
+            out.add(LANGUAGE_ALIASES.get(word, word))
+    return out or {"english"}
 
 # Language-blocker patterns keyed by language name (skipped if the user speaks that language)
 LANGUAGE_BLOCKER_PATTERNS = {
@@ -89,24 +116,33 @@ def is_freelance_offer(job: Dict) -> bool:
     company = (job.get("company") or "").strip().lower()
     if source in FREELANCE_SOURCES or company in FREELANCE_COMPANIES:
         return True
-    combined = f"{job.get('title', '')} {job.get('location', '')} {job.get('description', '')}"
-    return bool(FREELANCE_PATTERNS.search(combined))
+    title_loc = f"{job.get('title', '')} {job.get('location', '')}"
+    if FREELANCE_TITLE_PATTERNS.search(title_loc):
+        return True
+    return bool(FREELANCE_PATTERNS.search(f"{title_loc} {job.get('description', '')}"))
 
 
 def already_in_tracker(company: str, tracker: Dict[str, Dict]) -> bool:
-    """Fuzzy-matches the company; True if applied within LOOKBACK_DAYS or marked Skip."""
+    """Matches the company (exact key, shared prefix of >=6 chars, or fuzzy >=0.90);
+    True if applied within LOOKBACK_DAYS or marked Skip."""
     key = normalize_company_key(company)
     if not key:
         return False
     cutoff = (datetime.date.today() - datetime.timedelta(days=LOOKBACK_DAYS)).isoformat()
+
+    def _same(n: str) -> bool:
+        if not n:
+            return False
+        if key == n:
+            return True
+        short, long_ = sorted((key, n), key=len)
+        if len(short) >= 6 and long_.startswith(short):
+            return True
+        return difflib.SequenceMatcher(None, key, n).ratio() >= FUZZY_THRESHOLD
+
     for tkey, entry in tracker.items():
         names = {tkey, normalize_company_key(entry.get("company_name", ""))}
-        match = any(
-            n and (key == n or key in n or n in key
-                   or difflib.SequenceMatcher(None, key, n).ratio() >= FUZZY_THRESHOLD)
-            for n in names
-        )
-        if not match:
+        if not any(_same(n) for n in names):
             continue
         if entry.get("status", "").startswith("Skip"):
             return True
@@ -123,7 +159,7 @@ def classify_job_category(job: Dict, profile: Optional[Dict] = None) -> str:
     kws = [k.lower() for k in (targ.get("primary_category_keywords") or [primary.lower()]) if k]
     title = (job.get("title") or "").lower()
 
-    if any(k in title for k in kws):
+    if any_word_in(kws, title):
         return primary
     if primary in (job.get("tags") or []):
         return primary
@@ -164,15 +200,28 @@ def detect_countries(job: Dict) -> List[Dict[str, str]]:
     return found[:4] if found else [{"code": "?", "name": "Unknown", "flag": "🏳️?"}]
 
 
+def _blocked_languages(text: str, spoken: set) -> List[str]:
+    """Languages demanded by `text` that the candidate does not speak (handles 'French/German Speaker' lists)."""
+    found: List[str] = []
+    for lang_name, pat in LANGUAGE_BLOCKER_PATTERNS.items():
+        if lang_name not in spoken and re.search(pat, text, re.IGNORECASE):
+            found.append(lang_name.title())
+    for m in re.finditer(r"\b((?:[a-z]+\s*[/&,]\s*)+[a-z]+)\s+(?:speaker|speaking|required|mandatory|fluent)", text, re.IGNORECASE):
+        for word in re.split(r"\s*[/&,]\s*", m.group(1).lower()):
+            if word in LANGUAGE_BLOCKER_PATTERNS and word not in spoken and word.title() not in found:
+                found.append(word.title())
+    return found
+
+
 def _matches_role_list(title_low: str, roles: List[str]) -> bool:
     for r in roles:
         rl = str(r).strip().lower()
         if not rl:
             continue
-        if rl in title_low:
+        if word_in(rl, title_low):
             return True
-        words = [w for w in re.findall(r"[a-z0-9\+\#]+", rl) if len(w) > 2]
-        if len(words) >= 2 and all(w in title_low for w in words):
+        words = [w for w in re.findall(r"[\w\+\#&]+", rl) if len(w) > 2]
+        if len(words) >= 2 and all(word_in(w, title_low) for w in words):
             return True
     return False
 
@@ -213,11 +262,11 @@ def score_job(job: Dict, profile: Optional[Dict] = None) -> Tuple[float, str]:
         reasons_pos.append("Tier 3 adjacent/stretch role match")
     else:
         score = 5.0
-        reasons_pos.append("General technical alignment")
+        reasons_pos.append("General alignment")
 
-    # 2. Core & bonus skill matches
-    core_hits = [s for s in (targ.get("core_skills") or []) if s and str(s).lower() in combined]
-    bonus_hits = [s for s in (targ.get("bonus_skills") or []) if s and str(s).lower() in combined]
+    # 2. Core & bonus skill matches (whole words, so "ai" never matches "email")
+    core_hits = [s for s in (targ.get("core_skills") or []) if s and word_in(str(s), combined)]
+    bonus_hits = [s for s in (targ.get("bonus_skills") or []) if s and word_in(str(s), combined)]
     if core_hits:
         boost = min(2.0, 0.35 * len(core_hits))
         score += boost
@@ -267,34 +316,23 @@ def score_job(job: Dict, profile: Optional[Dict] = None) -> Tuple[float, str]:
             score -= 3.5
             reasons_neg.append("Hybrid outside preferred city/model")
 
-    # 4. Spoken-language blocker check
-    spoken = {str(l).strip().lower() for l in (cand.get("languages") or ["english"])}
-    # Map Spanish/English aliases
-    if "español" in spoken or "espanol" in spoken or "es" in spoken:
-        spoken.add("spanish")
-    if "en" in spoken:
-        spoken.add("english")
-    if "deutsch" in spoken:
-        spoken.add("german")
-    if "français" in spoken or "francais" in spoken:
-        spoken.add("french")
+    # 4. Spoken-language blocker check (aliases + proficiency suffixes handled by normalize_languages)
+    spoken = normalize_languages(cand.get("languages"))
 
-    lang_blockers = []
-    for lang_name, pat in LANGUAGE_BLOCKER_PATTERNS.items():
-        if lang_name in spoken:
-            continue
-        if re.search(pat, f"{title} {desc[:2500]}", re.IGNORECASE):
-            lang_blockers.append(lang_name.title())
+    title_lang_blockers = _blocked_languages(title, spoken)
+    lang_blockers = [l for l in _blocked_languages(desc[:2500], spoken) if l not in title_lang_blockers]
+    job["language_blocked"] = bool(title_lang_blockers)
+    lang_blockers = title_lang_blockers + lang_blockers
     if lang_blockers:
         score -= 3.5
         reasons_neg.append(f"Requires non-spoken language ({', '.join(lang_blockers)})")
 
-    # 5. Optional salary floor check
+    # 5. Optional salary floor check (only comparable when currencies match)
     min_sal = targ.get("min_salary")
     sal_text = job.get("salary") or ""
     if min_sal and sal_text and sal_text != "Not listed":
-        nums = [int(n.replace(".", "").replace(",", "")) for n in re.findall(r"\b(\d{2,3}[.,]?\d{3})\b", sal_text)]
-        if nums and max(nums) < int(min_sal):
+        amount = _salary_amount(sal_text, (targ.get("currency") or "").upper())
+        if amount is not None and amount < int(min_sal):
             score -= 1.0
             reasons_neg.append(f"Salary below floor ({sal_text} < {min_sal})")
 
@@ -317,22 +355,45 @@ def _salary(text: str) -> str:
     return m.group(1) if m else "Not listed"
 
 
+_CURRENCY_SYMBOLS = {"€": "EUR", "$": "USD", "£": "GBP"}
+
+
+def _salary_amount(sal_text: str, floor_currency: str = "") -> Optional[int]:
+    """Highest annual amount in a salary string; None if unparseable or in a different currency than the floor."""
+    cur = ""
+    for sym, code in _CURRENCY_SYMBOLS.items():
+        if sym in sal_text:
+            cur = code
+    for code in ("EUR", "USD", "GBP"):
+        if code in sal_text.upper():
+            cur = code
+    if floor_currency and cur and cur != floor_currency:
+        return None
+    nums = []
+    for raw, k in re.findall(r"(\d[\d.,]*)\s*([kK])?", sal_text):
+        digits = re.sub(r"[.,](?=\d{3}\b)", "", raw)
+        try:
+            val = float(digits.replace(",", ".")) * (1000 if k else 1)
+        except ValueError:
+            continue
+        if val >= 1000:
+            nums.append(int(val))
+    return max(nums) if nums else None
+
+
 def _load_seen_urls(max_cache_days: int = 14) -> Dict[str, Dict]:
-    if not SEEN_URLS_FILE.exists():
+    raw = load_json_safe(SEEN_URLS_FILE, {})
+    if not isinstance(raw, dict):
         return {}
-    try:
-        raw = json.loads(SEEN_URLS_FILE.read_text(encoding="utf-8"))
-        cutoff = (datetime.date.today() - datetime.timedelta(days=max_cache_days)).isoformat()
-        return {u: v for u, v in raw.items() if isinstance(v, dict) and v.get("seen_at", "") >= cutoff}
-    except Exception:
-        return {}
+    cutoff = (datetime.date.today() - datetime.timedelta(days=max_cache_days)).isoformat()
+    return {u: v for u, v in raw.items() if isinstance(v, dict) and v.get("seen_at", "") >= cutoff}
 
 
 def _save_seen_urls(cache: Dict[str, Dict]):
     try:
-        SEEN_URLS_FILE.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
-    except Exception as e:
-        print(f"[seen_urls] warning: {e}")
+        atomic_write_json(SEEN_URLS_FILE, cache)
+    except OSError as e:
+        print(f"[seen_urls] warning: {type(e).__name__}")
 
 
 def _resolve_linkedin_company(url: str) -> str:
@@ -387,11 +448,12 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
         for n, job in enumerate(jobs, 1):
             company = job["company"]
             url = job["url"]
-            if not url or url in seen_urls_in_batch:
+            nurl = normalize_url(url) if url else ""
+            if not url or nurl in seen_urls_in_batch:
                 stats["dup"] += 1
                 continue
             print(f"[Verify {n}/{total}] {company or '?'} | {job.get('title', '')[:60]}")
-            seen_urls_in_batch.add(url)
+            seen_urls_in_batch.add(nurl)
             if not company:
                 company = _resolve_linkedin_company(url)
                 if company:
@@ -448,10 +510,12 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                     ok, date_posted, final_url, description = verify_job_posting_with_playwright(url, page=_get_page())
                     if date_posted == "Unverified (Check ATS)" and job.get("date_hint"):
                         date_posted = job["date_hint"]
-                    seen_cache[url] = {
-                        "seen_at": today_iso, "ok": ok,
-                        "date_posted": date_posted, "final_url": final_url, "description": description,
-                    }
+                    # Transient errors must not poison the cache; "Gone"/stale results are cached.
+                    if not str(date_posted).startswith("Error"):
+                        seen_cache[url] = {
+                            "seen_at": today_iso, "ok": ok,
+                            "date_posted": date_posted, "final_url": final_url, "description": description,
+                        }
             if not ok:
                 print("    -> rejected: stale (>7d), aggregator or unreachable")
                 stats["stale"] += 1
@@ -480,12 +544,17 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 salary=_salary(f"{job['location']} {description}"),
                 description=description or job.get("description", ""),
             )
-            annotate(job)
+            annotate(job, tech=is_tech_profile(profile))
+            job["language"] = guess_language(job.get("title", ""), job.get("description", ""))
             job["category"] = classify_job_category(job, profile)
             job["countries"] = detect_countries(job)
             freelance = is_freelance_offer(job)
             job["is_freelance"] = freelance
             score, summary = score_job(job, profile)
+            if job.get("language_blocked"):
+                print(f"    -> rejected: title requires a language you do not speak ({summary[:80]})")
+                stats["lang"] = stats.get("lang", 0) + 1
+                continue
             job["match_score"] = score
             job["score_display"] = f"{score:.1f}*" if (((not allow_freelance) and freelance) or job.get("needs_check")) else f"{score:.1f}"
             job["fit_summary"] = summary

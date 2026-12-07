@@ -13,17 +13,15 @@ Setup Requirements:
 import base64
 import datetime
 import json
-import os
 import re
 import sys
 import time
-from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import httplib2
 import requests
 from bs4 import BeautifulSoup
-from google.auth.exceptions import RefreshError
+from google.auth.exceptions import RefreshError, TransportError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_httplib2 import AuthorizedHttp
@@ -41,6 +39,7 @@ from config import (
     load_profile,
     normalize_company_key,
 )
+from utils import atomic_write_json, atomic_write_text, load_json_safe, normalize_url
 
 # =====================================================================
 # CONFIGURATION & CONSTANTS
@@ -72,7 +71,8 @@ REJECTION_KEYWORDS_EN = [
     "not moving forward",
     "won't be moving forward",
     "will not be moving forward",
-    "unfortunately",
+    "unfortunately, we",
+    "unfortunately we",
     "not to move forward",
     "other candidates",
     "decided to pursue other",
@@ -83,9 +83,12 @@ REJECTION_KEYWORDS_ES = [
     "no continuar con tu candidatura",
     "no ha sido seleccionada",
     "descartar tu candidatura",
-    "lamentablemente",
+    "lamentablemente no",
+    "lamentamos informarte",
     "otros candidatos que se ajustan",
     "no seguir adelante",
+    "infelizmente",
+    "outros candidatos",
 ]
 
 VIEWED_KEYWORDS = [
@@ -119,6 +122,11 @@ def get_gmail_service(required: bool = False):
     if TOKEN_FILE.exists():
         try:
             creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+            # Never reuse a token granted with broader scopes than read-only Gmail
+            granted = set(creds.scopes or [])
+            if granted and not granted.issubset(set(SCOPES)):
+                print("[AUTH] token.json has broader scopes than gmail.readonly; ignoring it.")
+                creds = None
         except Exception:
             creds = None
 
@@ -129,6 +137,9 @@ def get_gmail_service(required: bool = False):
             except RefreshError:
                 print("[AUTH] Refresh token expired or revoked. Starting re-authentication flow...")
                 creds = None
+            except TransportError as e:
+                print(f"[Gmail] Network error while refreshing token ({type(e).__name__}); continuing without Gmail.")
+                return None
 
         if not creds or not creds.valid:
             if not CREDENTIALS_FILE.exists():
@@ -140,10 +151,14 @@ def get_gmail_service(required: bool = False):
                     raise FileNotFoundError(msg)
                 print(f"[Gmail] {msg} Continuing without Gmail inbox sync.")
                 return None
+            if not required and not sys.stdin.isatty():
+                print("[Gmail] Authorization needed but this run is non-interactive; run `python job_scout.py` "
+                      "once in a terminal to sign in. Continuing without Gmail inbox sync.")
+                return None
             flow = InstalledAppFlow.from_client_secrets_file(str(CREDENTIALS_FILE), SCOPES)
             creds = flow.run_local_server(port=0)
 
-        TOKEN_FILE.write_text(creds.to_json(), encoding="utf-8")
+        atomic_write_text(TOKEN_FILE, creds.to_json())
 
     authed_http = AuthorizedHttp(creds, http=httplib2.Http(timeout=30))
     return build("gmail", "v1", http=authed_http)
@@ -175,17 +190,16 @@ def _execute_with_backoff(request, retries: int = 6):
 def _load_gmail_msg_cache() -> Dict[str, Dict]:
     if not GMAIL_MSG_CACHE_FILE.exists():
         return {}
-    try:
-        raw = json.loads(GMAIL_MSG_CACHE_FILE.read_text(encoding="utf-8"))
-        cutoff_ts = time.time() - (LOOKBACK_DAYS + 7) * 86400
-        return {mid: v for mid, v in raw.items() if isinstance(v, dict) and v.get("ts", 0) >= cutoff_ts}
-    except Exception:
+    raw = load_json_safe(GMAIL_MSG_CACHE_FILE, {}, use_backup=False)
+    if not isinstance(raw, dict):
         return {}
+    cutoff_ts = time.time() - (LOOKBACK_DAYS + 7) * 86400
+    return {mid: v for mid, v in raw.items() if isinstance(v, dict) and v.get("ts", 0) >= cutoff_ts}
 
 
 def _save_gmail_msg_cache(cache: Dict[str, Dict]):
     try:
-        GMAIL_MSG_CACHE_FILE.write_text(json.dumps(cache, ensure_ascii=False), encoding="utf-8")
+        atomic_write_json(GMAIL_MSG_CACHE_FILE, cache, indent=None)
     except Exception as e:
         print(f"[Gmail Cache] warning: {e}")
 
@@ -444,15 +458,15 @@ def sync_inbox_to_tracker(service) -> Dict[str, Dict]:
     pre_seeded = get_pre_seeded_companies(profile)
     ignored_keys = get_ignored_company_keys(profile)
 
-    tracker: Dict[str, Dict] = {}
-    if TRACKER_FILE.exists():
-        tracker = json.loads(TRACKER_FILE.read_text(encoding="utf-8"))
+    tracker: Dict[str, Dict] = load_json_safe(TRACKER_FILE, {})
+    if not isinstance(tracker, dict):
+        tracker = {}
 
     for k, v in pre_seeded.items():
         tracker[k] = v
 
     if service is None:
-        TRACKER_FILE.write_text(json.dumps(tracker, indent=2, ensure_ascii=False), encoding="utf-8")
+        atomic_write_json(TRACKER_FILE, tracker, backup=True)
         print(f"[Sync Skipped] Gmail not connected. {len(tracker)} pre-seeded/existing entries loaded.")
         return tracker
 
@@ -546,7 +560,7 @@ def sync_inbox_to_tracker(service) -> Dict[str, Dict]:
     _LOCAL_MSG_INDEX = list(msg_cache.values())
     _GMAIL_COMPANY_CHECK_CACHE.clear()
 
-    if (profile.get("features") or {}).get("ai_review", True):
+    if (profile.get("features") or {}).get("ai_review", True) and (profile.get("features") or {}).get("ai_gmail", False):
         try:
             from ai_review import review_gmail_messages_with_ai
             review_gmail_messages_with_ai(
@@ -560,7 +574,7 @@ def sync_inbox_to_tracker(service) -> Dict[str, Dict]:
         except Exception as e:
             print(f"[AI Gmail] skipped due to error: {e}")
 
-    TRACKER_FILE.write_text(json.dumps(tracker, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_json(TRACKER_FILE, tracker, backup=True)
     print(f"[Sync Complete] {len(tracker)} companies tracked in {TRACKER_FILE.name} (Gmail API fetched {fetched_new} new msgs, {cache_hits} cached)")
     return tracker
 
@@ -675,10 +689,26 @@ def _extract_job_description(soup: BeautifulSoup, json_ld_items: list) -> str:
     return ""
 
 
+def _iter_json_ld(data):
+    """Yields JSON-LD objects, flattening lists and @graph containers."""
+    if isinstance(data, list):
+        for d in data:
+            yield from _iter_json_ld(d)
+    elif isinstance(data, dict):
+        yield data
+        if isinstance(data.get("@graph"), list):
+            yield from _iter_json_ld(data["@graph"])
+
+
 def _verify_page(page, url: str, max_age_days: int = 7) -> Tuple[bool, Optional[str], str, str]:
+    """Returns (ok, date_or_status, final_url, description).
+    A status starting with "Error:" is a transient failure (timeout/network) and must not be cached as a verdict;
+    "Gone:" means the posting no longer exists (HTTP 404/410)."""
     try:
-        page.goto(url, wait_until="domcontentloaded", timeout=20000)
+        resp = page.goto(url, wait_until="domcontentloaded", timeout=20000)
         final_url = page.url
+        if resp is not None and resp.status in (404, 410):
+            return False, f"Gone: HTTP {resp.status}", final_url, ""
 
         if any(agg in final_url.lower() for agg in AGGREGATOR_DOMAINS):
             return False, None, final_url, ""
@@ -692,17 +722,16 @@ def _verify_page(page, url: str, max_age_days: int = 7) -> Tuple[bool, Optional[
 
         for script in soup.find_all("script", type="application/ld+json"):
             try:
-                data = json.loads(script.string or "{}")
-                items = data if isinstance(data, list) else [data]
+                items = list(_iter_json_ld(json.loads(script.string or "{}")))
                 json_ld_items.extend(items)
                 for item in items:
-                    if isinstance(item, dict) and "datePosted" in item and date_posted_result is None:
-                        date_str = item["datePosted"][:10]
+                    if "datePosted" in item and date_posted_result is None:
+                        date_str = str(item["datePosted"])[:10]
                         posted_dt = datetime.date.fromisoformat(date_str)
-                        age_days = (datetime.date.today() - posted_dt).days
-                        is_valid_date = age_days <= max_age_days
+                        posted_age = (datetime.date.today() - posted_dt).days
+                        is_valid_date = posted_age <= max_age_days
                         date_posted_result = date_str
-            except Exception:
+            except (ValueError, TypeError, AttributeError):
                 continue
 
         description = _extract_job_description(soup, json_ld_items)
@@ -712,7 +741,7 @@ def _verify_page(page, url: str, max_age_days: int = 7) -> Tuple[bool, Optional[
 
         return True, "Unverified (Check ATS)", final_url, description
     except Exception as e:
-        return False, f"Error: {e}", url, ""
+        return False, f"Error: {type(e).__name__}", url, ""
 
 
 def verify_job_posting_with_playwright(url: str, max_age_days: int = 7, page=None) -> Tuple[bool, Optional[str], str, str]:
@@ -776,6 +805,9 @@ def generate_daily_report(tracker: Dict[str, Dict], verified_jobs: List[Dict]):
         "| :--- | :--- | :--- | :--- | :--- | :--- |",
     ])
 
+    def _md(v) -> str:
+        return str(v).replace("|", "\\|").replace("\n", " ")
+
     sorted_entries = sorted(
         tracker.values(),
         key=lambda x: x.get("last_update_date", ""),
@@ -783,13 +815,31 @@ def generate_daily_report(tracker: Dict[str, Dict], verified_jobs: List[Dict]):
     )
     for entry in sorted_entries:
         lines.append(
-            f"| **{entry['company_name']}** | {entry['role_title']} | "
-            f"{entry['date_applied']} | {entry['last_update_date']} | "
-            f"`{entry['status']}` | {entry.get('language', 'EN')} |"
+            f"| **{_md(entry.get('company_name', '?'))}** | {_md(entry.get('role_title', ''))} | "
+            f"{entry.get('date_applied', '')} | {entry.get('last_update_date', '')} | "
+            f"`{entry.get('status', '')}` | {entry.get('language', 'EN')} |"
         )
 
-    DAILY_REPORT_FILE.write_text("\n".join(lines), encoding="utf-8")
+    atomic_write_text(DAILY_REPORT_FILE, "\n".join(lines))
     print(f"[Report Generated] Saved to {DAILY_REPORT_FILE.name}")
+
+
+def _job_dedup_keys(job: Dict) -> Tuple[str, str]:
+    return (
+        normalize_company_key(job.get("company", "")),
+        re.sub(r"\s+", " ", (job.get("title") or "").lower()).strip(),
+    )
+
+
+def _load_previous_payload() -> Dict:
+    """Parses the existing data.js (if any) so a failed flow can keep its previous tab."""
+    try:
+        text = DATA_JS_FILE.read_text(encoding="utf-8-sig")
+        start, end = text.index("{"), text.rindex("}")
+        data = json.loads(text[start:end + 1])
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
 
 def write_data_js(
@@ -811,9 +861,9 @@ def write_data_js(
         "parttime_jobs": parttime_jobs or [],
         "parttime_generated_at": now_iso if parttime_jobs is not None else None,
     }
-    DATA_JS_FILE.write_text(
+    atomic_write_text(
+        DATA_JS_FILE,
         "window.JOB_SCOUT_DATA = " + json.dumps(payload, indent=2, ensure_ascii=False) + ";\n",
-        encoding="utf-8",
     )
     print(f"[Data Exported] {DATA_JS_FILE.name} (open index.html)")
 
@@ -840,7 +890,8 @@ if __name__ == "__main__":
     else:
         print("[Step 1/5] Gmail sync disabled in profile.json (skipping).")
 
-    print(f"[Step 2/5] Syncing last {LOOKBACK_DAYS} days of Gmail into tracker...")
+    print(f"[Step 2/5] Syncing last {LOOKBACK_DAYS} days of Gmail into tracker..." if gmail_service is not None
+          else "[Step 2/5] Loading tracker (no Gmail connection)...")
     current_tracker = sync_inbox_to_tracker(gmail_service)
 
     print("[Step 3/5] Searching job sources (LinkedIn, ATS boards, remote feeds)...")
@@ -855,7 +906,8 @@ if __name__ == "__main__":
     print("[Step 4/5] Verifying candidates (dedup, dates, tags, level, scoring)...")
     verified = verify_jobs(candidates, current_tracker, gmail_service)
 
-    local_results = []
+    previous = _load_previous_payload()
+    local_results = None
     if features.get("local_city_tab", False) and city:
         print(f"[Step 4b/5] Local City flow ({city})...")
         try:
@@ -864,10 +916,19 @@ if __name__ == "__main__":
         except Exception as e:
             import traceback
             traceback.print_exc()
-            print(f"[Local] FAILED, continuing without it: {e}")
-        print(f"[Local] {len(local_results)} offers for the {city} tab")
+            print(f"[Local] FAILED, keeping the previous Local tab: {e}")
+            local_results = previous.get("local_jobs") or None
+        if local_results is not None:
+            main_keys = {_job_dedup_keys(j) for j in verified}
+            main_urls = {normalize_url(j.get("final_url") or j.get("url") or "") for j in verified}
+            local_results = [
+                j for j in local_results
+                if _job_dedup_keys(j) not in main_keys
+                and normalize_url(j.get("final_url") or j.get("url") or "") not in main_urls
+            ]
+            print(f"[Local] {len(local_results)} offers for the {city} tab (jobs already in the main tab removed)")
 
-    parttime_results = []
+    parttime_results = None
     if features.get("parttime_tab", False) and city:
         print(f"[Step 4c/5] Optional Part-Time local flow ({city})...")
         try:
@@ -876,8 +937,9 @@ if __name__ == "__main__":
         except Exception as e:
             import traceback
             traceback.print_exc()
-            print(f"[PartTime] FAILED, continuing without it: {e}")
-        print(f"[PartTime] {len(parttime_results)} offers for the Part-Time tab")
+            print(f"[PartTime] FAILED, keeping the previous Part-Time tab: {e}")
+            parttime_results = previous.get("parttime_jobs") or None
+        print(f"[PartTime] {len(parttime_results or [])} offers for the Part-Time tab")
 
     print("[Step 5/5] Writing dashboard data and daily report...")
     write_data_js(current_tracker, verified, local_results, parttime_results)

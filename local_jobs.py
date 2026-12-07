@@ -20,12 +20,11 @@ import re
 import sys
 import time
 import urllib.parse
-import xml.etree.ElementTree as ET
-from pathlib import Path
 from typing import Dict, List, Optional
 
 import requests
 from bs4 import BeautifulSoup
+from defusedxml import ElementTree as ET
 
 from config import (
     ROOT,
@@ -35,7 +34,10 @@ from config import (
     is_spain_profile,
     load_profile,
 )
+import search_jobs
 from search_jobs import is_relevant_title
+from utils import age_days as utils_age_days
+from utils import atomic_write_text, guess_language, load_json_safe
 
 COMPANIES_FILE = ROOT / "local_companies.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept-Language": "en-US,en;q=0.9,es;q=0.8"}
@@ -129,17 +131,16 @@ def _get_local_linkedin_queries(profile: Dict) -> List[str]:
         return LINKEDIN_QUERIES
     li_map = targ.get("linkedin_queries") or {}
     flat = [q for qs in li_map.values() for q in (qs or []) if str(q).strip()]
-    return flat or LINKEDIN_QUERIES
+    if flat:
+        return flat
+    roles = ((targ.get("target_roles") or {}).get("tier1") or [])[:6]
+    if roles:
+        return [" OR ".join(f'"{r}"' for r in roles)]
+    return LINKEDIN_QUERIES
 
 
 def _age_days(iso: str) -> Optional[int]:
-    try:
-        d = datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))
-        if d.tzinfo is None:
-            d = d.replace(tzinfo=datetime.timezone.utc)
-        return (datetime.datetime.now(datetime.timezone.utc) - d.astimezone(datetime.timezone.utc)).days
-    except Exception:
-        return None
+    return utils_age_days(iso)
 
 
 def _clean_html(raw: str) -> str:
@@ -164,6 +165,9 @@ def _job(title, company, location, url, source, lang="EN", date_hint="", descrip
     return j
 
 
+MAX_LINKEDIN_429S = 4  # cumulative per run; a lucky success does not reset it
+
+
 def search_linkedin_local(profile: Dict, log=print) -> List[Dict]:
     loc_cfg = profile.get("location") or {}
     country = (loc_cfg.get("country") or "").strip()
@@ -173,7 +177,9 @@ def search_linkedin_local(profile: Dict, log=print) -> List[Dict]:
 
     queries = _get_local_linkedin_queries(profile)
     out: Dict[str, Dict] = {}
-    strikes = 0
+    if getattr(search_jobs, "_LINKEDIN_STOPPED", False):
+        log("[Local][LinkedIn] skipped: the main flow was already rate-limited by LinkedIn in this run")
+        return []
     total_429s = 0
     with requests.Session() as session:
         for city in cities:
@@ -193,17 +199,16 @@ def search_linkedin_local(profile: Dict, log=print) -> List[Dict]:
                                 timeout=(10, 20),
                             )
                         except requests.RequestException as e:
-                            log(f"[Local][LinkedIn] {city} q{qi} p{page}: {e}")
+                            log(f"[Local][LinkedIn] {city} q{qi} p{page}: {type(e).__name__}")
                             r = None
                             break
                         if r.status_code != 429:
-                            strikes = 0
                             break
-                        strikes += 1
                         total_429s += 1
-                        log(f"[Local][LinkedIn] rate limited (429) on {city} q{qi} p{page}; backing off 25s (strike {strikes}/4)")
-                        if strikes >= 4 or total_429s >= 8:
+                        log(f"[Local][LinkedIn] rate limited (429) on {city} q{qi} p{page}; backing off 25s (strike {total_429s}/{MAX_LINKEDIN_429S})")
+                        if total_429s >= MAX_LINKEDIN_429S:
                             log("[Local][LinkedIn] persistent rate limiting, stopping LinkedIn (partial results kept)")
+                            search_jobs._LINKEDIN_STOPPED = True
                             return list(out.values())
                         time.sleep(25)
                     if r is None or r.status_code != 200:
@@ -317,7 +322,8 @@ def search_ticjob_local(profile: Dict, log=print) -> List[Dict]:
 def _load_companies() -> Dict[str, List[str]]:
     if not COMPANIES_FILE.exists():
         return {}
-    return json.loads(COMPANIES_FILE.read_text(encoding="utf-8"))
+    data = load_json_safe(COMPANIES_FILE, {}, use_backup=False)
+    return data if isinstance(data, dict) else {}
 
 
 def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
@@ -383,7 +389,7 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
             r = requests.get(f"https://{host}/jobs.rss", headers=HEADERS, timeout=20)
             if r.status_code != 200 or "<rss" not in r.text[:400]:
                 return found
-            for item in ET.fromstring(r.text).findall(".//item"):
+            for item in ET.fromstring(r.content).findall(".//item"):
                 title = (item.findtext("title") or "").strip()
                 locs = ", ".join(el.text for el in item.iter() if el.tag.endswith("location") and el.text)
                 try:
@@ -392,7 +398,7 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
                     posted = ""
                 text = f"{locs} {item.findtext('description') or ''}"
                 if (_in_local_city(locs, profile) or (not locs and _in_local_city(text, profile))) and _is_local_relevant_title(title, profile) \
-                        and (_age_days(posted) if posted else 0) <= MAX_AGE_DAYS_ATS:
+                        and (_age_days(posted) or 0 if posted else 0) <= MAX_AGE_DAYS_ATS:
                     comp_name = (slug.split(".")[-2] if "." in slug else slug).title()
                     found.append(_job(title, comp_name, locs or city, (item.findtext("link") or "").strip(),
                                       "Teamtailor", "EN", posted, _clean_html(item.findtext("description") or "")))
@@ -427,14 +433,14 @@ def search_local(log=print) -> List[Dict]:
                 if j["url"] and j["url"] not in found:
                     found[j["url"]] = j
         except Exception as e:
-            log(f"[Local] {name} FAILED: {type(e).__name__}: {e}")
+            log(f"[Local] {name} FAILED: {type(e).__name__}")
     log(f"[Local] {len(found)} candidates")
     return list(found.values())
 
 
 def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=print) -> List[Dict]:
     from job_scout import live_gmail_company_check
-    from taxonomy import annotate
+    from taxonomy import annotate, is_tech_profile
     from verify_jobs import (
         _salary,
         already_in_tracker,
@@ -481,11 +487,15 @@ def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=
         job["date_posted"] = job.get("date_hint") or "Unverified"
         job["final_url"] = job["url"]
         job["salary"] = _salary(f"{job['location']} {job.get('description', '')}")
-        annotate(job)
+        annotate(job, tech=is_tech_profile(profile))
+        job["language"] = guess_language(job.get("title", ""), job.get("description", ""))
         job["category"] = classify_job_category(job, profile)
         job["countries"] = detect_countries(job)
         job["is_freelance"] = is_freelance_offer(job)
         score, summary = score_job(job, profile)
+        if job.get("language_blocked"):
+            stats["lang"] = stats.get("lang", 0) + 1
+            continue
         job["match_score"] = score
         job["score_display"] = f"{score:.1f}*" if (((not allow_freelance) and job["is_freelance"]) or job.get("needs_check")) else f"{score:.1f}"
         job["fit_summary"] = summary
@@ -498,7 +508,7 @@ def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=
             from ai_review import review_jobs_with_ai
             review_jobs_with_ai(verified, max_batches=2)
         except Exception as e:
-            log(f"[Local][AI Review] skipped: {e}")
+            log(f"[Local][AI Review] skipped: {type(e).__name__}")
     log(f"[Local] Verify summary: {stats}")
     return verified
 
@@ -512,11 +522,11 @@ if __name__ == "__main__":
 
     if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    m = re.match(r"window\.JOB_SCOUT_DATA = (.*);\s*$", DATA_JS_FILE.read_text(encoding="utf-8"), re.S) if DATA_JS_FILE.exists() else None
+    m = re.match(r"window\.JOB_SCOUT_DATA = (.*);\s*$", DATA_JS_FILE.read_text(encoding="utf-8-sig"), re.S) if DATA_JS_FILE.exists() else None
     data = json.loads(m.group(1)) if m else {"generated_at": None, "tracker": [], "jobs": []}
-    tracker = json.loads(Path(TRACKER_FILE).read_text(encoding="utf-8")) if Path(TRACKER_FILE).exists() else {}
+    tracker = load_json_safe(TRACKER_FILE, {})
     jobs = run_local(tracker, get_gmail_service(required=False))
     data["local_jobs"] = jobs
     data["local_generated_at"] = datetime.datetime.now().isoformat(timespec="seconds")
-    DATA_JS_FILE.write_text("window.JOB_SCOUT_DATA = " + json.dumps(data, indent=2, ensure_ascii=False) + ";\n", encoding="utf-8")
+    atomic_write_text(DATA_JS_FILE, "window.JOB_SCOUT_DATA = " + json.dumps(data, indent=2, ensure_ascii=False) + ";\n")
     print(f"[Local] Done: {len(jobs)} offers written to data.js")

@@ -11,6 +11,8 @@ import re
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from utils import word_in
+
 ROOT = Path(__file__).resolve().parent
 PROFILE_FILE = ROOT / "profile.json"
 EXAMPLE_PROFILE_FILE = ROOT / "profile.example.json"
@@ -22,7 +24,7 @@ _WARNED_EXAMPLE = False
 def normalize_company_key(name: str) -> str:
     """Normalizes a company name for deduplication in tracker.json."""
     name = (name or "").split("/")[0]
-    cleaned = re.sub(r"[^a-zA-Z0-9áéíóúñÁÉÍÓÚÑäöüßÄÖÜ\s]", "", name).strip().lower()
+    cleaned = re.sub(r"[^\w\s]|_", "", name).strip().lower()
     noise = (
         r"\s+(hiring team|talent acquisition|talent team|recruiting team|careers|"
         r"es|s l|sl|s a|sa|inc|llc|ltd|gmbh|bv|sas|group|españa|spain|latam|usa|uk)$"
@@ -35,6 +37,25 @@ def normalize_company_key(name: str) -> str:
     return re.sub(r"\s+", "", cleaned)
 
 
+def _read_profile_json(path: Path) -> Dict:
+    """Reads a profile (UTF-8, BOM tolerant) and fails with a friendly, actionable message."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as e:
+        raise SystemExit(
+            f"[Config] {path.name} is not valid JSON (line {e.lineno}, column {e.colno}: {e.msg}). "
+            "Fix it, or re-run `python setup_wizard.py` to regenerate it."
+        )
+    except UnicodeDecodeError:
+        raise SystemExit(f"[Config] {path.name} is not UTF-8 encoded. Save it as UTF-8 and retry.")
+    if not isinstance(data, dict):
+        raise SystemExit(f"[Config] {path.name} must contain a JSON object at the top level.")
+    for key in ("candidate", "location", "work_model", "targeting"):
+        if not isinstance(data.get(key, {}), dict):
+            raise SystemExit(f"[Config] '{key}' in {path.name} must be a JSON object.")
+    return data
+
+
 def load_profile(force_reload: bool = False) -> Dict:
     """Loads profile.json (or falls back to profile.example.json with a one-time notice)."""
     global _PROFILE_CACHE, _WARNED_EXAMPLE
@@ -42,7 +63,7 @@ def load_profile(force_reload: bool = False) -> Dict:
         return _PROFILE_CACHE
 
     if PROFILE_FILE.exists():
-        _PROFILE_CACHE = json.loads(PROFILE_FILE.read_text(encoding="utf-8"))
+        _PROFILE_CACHE = _read_profile_json(PROFILE_FILE)
         return _PROFILE_CACHE
 
     if EXAMPLE_PROFILE_FILE.exists():
@@ -52,7 +73,7 @@ def load_profile(force_reload: bool = False) -> Dict:
                 "Run `python setup_wizard.py` (or ask your AI assistant using AI_SETUP_GUIDE.md) to personalize."
             )
             _WARNED_EXAMPLE = True
-        _PROFILE_CACHE = json.loads(EXAMPLE_PROFILE_FILE.read_text(encoding="utf-8"))
+        _PROFILE_CACHE = _read_profile_json(EXAMPLE_PROFILE_FILE)
         return _PROFILE_CACHE
 
     raise FileNotFoundError(
@@ -145,13 +166,19 @@ def build_remote_region_regex(profile: Optional[Dict] = None) -> re.Pattern:
     # Generic truly-global indicators (never bare "remote")
     extras = ["worldwide", "anywhere", "global"]
     joined_low = " ".join(raw_terms).lower()
-    if any(k in joined_low for k in ("spain", "españa", "espana")):
+
+    def _has(*keys: str) -> bool:
+        return any(word_in(k, joined_low) for k in keys)
+
+    if _has("spain", "españa", "espana"):
         extras.extend(["españa", "spain", "cet", "cest", "utc+1"])
-    if any(k in joined_low for k in ("europe", "european union", "eu", "emea")):
+    if _has("portugal"):
+        extras.extend(["portugal", "lisboa", "lisbon", "wet", "iberia"])
+    if _has("europe", "european union", "eu", "emea"):
         extras.extend(["europe", "europa", "european union", "unión europea", "emea", "european time", "cet", "cest"])
-    if any(k in joined_low for k in ("united states", "usa", "north america")):
+    if _has("united states", "usa", "north america"):
         extras.extend(["united states", "usa", "u.s.", "us-remote", "north america", "americas", "est", "pst", "cst"])
-    if any(k in joined_low for k in ("united kingdom", "uk", "britain")):
+    if _has("united kingdom", "uk", "britain"):
         extras.extend(["united kingdom", "great britain", "england", "london", "gmt", "bst"])
 
     patterns = []
@@ -161,10 +188,7 @@ def build_remote_region_regex(profile: Optional[Dict] = None) -> re.Pattern:
         if not tl or tl in seen or tl in ("remote", "remoto", "teletrabajo"):
             continue
         seen.add(tl)
-        if len(tl) <= 3:
-            patterns.append(rf"\b{re.escape(tl)}\b")
-        else:
-            patterns.append(re.escape(tl))
+        patterns.append(rf"(?<!\w){re.escape(tl)}(?!\w)")
     if not patterns:
         return re.compile(r".*", re.IGNORECASE)
     return re.compile("|".join(patterns), re.IGNORECASE)
@@ -187,17 +211,25 @@ def is_valid_location(location_text: str, description_text: str = "", profile: O
 
     loc_raw = (location_text or "").strip()
     loc_low = loc_raw.lower()
-    combined = f"{loc_low} {(description_text or '').lower()}"
-    is_remote = any(
-        w in combined
-        for w in ("100% remote", "100% remoto", "100% teletrabajo", "fully remote", "full remote", "remote", "teletrabajo", "remoto")
-    )
+    desc_low = (description_text or "").lower()
+    remote_words = ("100% remote", "100% remoto", "100% teletrabajo", "fully remote", "full remote", "remote", "teletrabajo", "remoto")
+    strong_remote_words = ("100% remote", "100% remoto", "100% teletrabajo", "fully remote", "full remote", "totalmente remoto")
+
+    region_re = build_remote_region_regex(p)
+    loc_says_remote = any(w in loc_low for w in remote_words)
+    bare_location = not loc_raw or bool(_BARE_REMOTE_RE.match(loc_raw))
+    # A region/country-wide location without a specific city ("Portugal", "Europe")
+    region_wide = bool(loc_raw and "," not in loc_raw and region_re.search(loc_raw))
+    # Remote evidence comes from the location text; the description only counts when it is
+    # explicit (100% / fully remote) and the location is bare or region-wide, so boilerplate
+    # like "remote-friendly culture" cannot rescue an on-site job in another city.
+    desc_says_remote = (bare_location or region_wide) and any(w in desc_low for w in strong_remote_words)
+    is_remote = loc_says_remote or desc_says_remote
 
     if is_remote and allow_remote:
-        region_re = build_remote_region_regex(p)
         # If location_text names a specific place (e.g. "San Francisco 100% remote"), validate location_text
         # itself so company-boilerplate words like "global" in the description don't bypass the region rule.
-        if not loc_raw or _BARE_REMOTE_RE.match(loc_raw):
+        if bare_location:
             if not description_text or region_re.search(description_text):
                 return True
         elif region_re.search(loc_raw):
@@ -208,16 +240,16 @@ def is_valid_location(location_text: str, description_text: str = "", profile: O
 
     # Local (Hybrid or On-site) checks
     blocked = get_blocked_towns(p)
-    if blocked and any(town in loc_low for town in blocked):
+    if blocked and any(word_in(town, loc_low) for town in blocked):
         return False
 
     city_terms = get_city_terms(p)
     if city_only and city_terms:
-        return any(term in loc_low for term in city_terms)
+        return any(word_in(term, loc_low) for term in city_terms)
 
     country = ((p.get("location") or {}).get("country") or "").strip().lower()
     if country:
-        return country in loc_low or any(term in loc_low for term in city_terms)
+        return word_in(country, loc_low) or any(word_in(term, loc_low) for term in city_terms)
     return True
 
 

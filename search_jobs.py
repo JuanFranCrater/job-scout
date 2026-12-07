@@ -10,21 +10,20 @@ Sources:
   - Optional Spain-specific boards (Manfred, Tecnoempleo, Ticjob) when enabled in profile.json
 """
 
+from __future__ import annotations
+
 import concurrent.futures
 import datetime
 import email.utils
-import json
 import random
 import re
 import time
 import urllib.parse
-import xml.etree.ElementTree as ET
-from pathlib import Path
-from typing import Dict, List
+from typing import TYPE_CHECKING, Dict, List
 
 import requests
 from bs4 import BeautifulSoup
-from playwright.sync_api import Page, sync_playwright
+from defusedxml import ElementTree as ET
 
 from config import (
     ROOT,
@@ -34,18 +33,28 @@ from config import (
     is_valid_location,
     load_profile,
 )
+from taxonomy import is_tech_profile
+from utils import age_days as _age_days
+from utils import any_word_in, load_json_safe, word_in
+
+if TYPE_CHECKING:  # Playwright is only needed for the optional Spain browser boards
+    from playwright.sync_api import Page
 
 _LINKEDIN_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
     "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
 }
-_LINKEDIN_MAX_STRIKES = 4
+_LINKEDIN_MAX_STRIKES = 4  # cumulative; a successful request only decays the counter by one
 _LINKEDIN_STRIKES = 0
 _LINKEDIN_STOPPED = False
 _TECNO_BLOCKED = False
 
 PRODUCT_KEYWORDS = ["product owner", "product manager"]
 PRODUCT_TOO_SENIOR = ["senior", "sr.", "sr ", "staff", "principal", "lead", "head", "director", "global", "vp ", "chief", "group "]
+
+
+class _SkipSource(Exception):
+    """Raised to skip a source that does not apply to the current profile."""
 
 
 def _job(title, company, location, url, source, lang) -> Dict:
@@ -59,6 +68,12 @@ def _job(title, company, location, url, source, lang) -> Dict:
     }
 
 
+_JUNIOR_TITLE_TERMS = (
+    "junior", "jr", "trainee", "graduate", "entry level", "entry-level", "werkstudent", "working student",
+    "intern", "internship", "estagiário", "estagiaria", "estágio", "apprentice", "praktikant",
+)
+
+
 def _wants_eu_feeds(profile: Dict) -> bool:
     loc = profile.get("location") or {}
     text = " ".join(
@@ -69,7 +84,7 @@ def _wants_eu_feeds(profile: Dict) -> bool:
         "netherlands", "portugal", "italy", "poland", "ireland", "sweden", "switzerland",
         "austria", "belgium", "uk", "united kingdom", "worldwide", "anywhere", "global",
     )
-    return any(h in text for h in eu_hints)
+    return any_word_in(eu_hints, text)
 
 
 def is_relevant_title(title: str) -> bool:
@@ -79,14 +94,16 @@ def is_relevant_title(title: str) -> bool:
     targ = profile.get("targeting") or {}
     t = (title or "").lower()
 
-    reject_kws = [k.lower() for k in (targ.get("reject_title_keywords") or [])]
-    if any(k in t for k in reject_kws):
+    reject_kws = [str(k).lower() for k in (targ.get("reject_title_keywords") or []) if str(k).strip()]
+    if any_word_in(reject_kws, t):
+        return False
+    if not targ.get("allow_junior", False) and any_word_in(_JUNIOR_TITLE_TERMS, t):
         return False
 
     # 1. Direct hit against user's primary category keywords or extra title keywords
     primary_kws = [k.lower() for k in (targ.get("primary_category_keywords") or []) if k]
     extra_kws = [k.lower() for k in (targ.get("extra_title_keywords") or []) if k]
-    if any(k in t for k in primary_kws + extra_kws):
+    if any_word_in(primary_kws + extra_kws, t):
         return True
 
     # 2. Direct or multi-word hit against user's configured target roles (tier1 / tier2 / tier3)
@@ -96,10 +113,10 @@ def is_relevant_title(title: str) -> bool:
             rl = str(role).strip().lower()
             if not rl:
                 continue
-            if rl in t:
+            if word_in(rl, t):
                 return True
-            words = [w for w in re.findall(r"[a-z0-9áéíóúñ\+\#]+", rl) if len(w) > 2]
-            if len(words) >= 2 and all(w in t for w in words):
+            words = [w for w in re.findall(r"[\w\+\#&]+", rl) if len(w) > 2]
+            if len(words) >= 2 and all(word_in(w, t) for w in words):
                 return True
 
     # 3. Optional career-pivot tech taxonomy fallback (opt-in via include_all_tech_fields or allowed_taxonomy_tags)
@@ -109,16 +126,16 @@ def is_relevant_title(title: str) -> bool:
         return False
 
     from taxonomy import classify_tags
-    tags = classify_tags(title)
+    tags = classify_tags(title, tech=True)
     if not tags:
         return False
     if allowed_tags and not any(tag in allowed_tags for tag in tags):
         return False
 
     if targ.get("exclude_senior_generic_product", False):
-        if tags == ["Product"] and any(k in t for k in PRODUCT_KEYWORDS):
-            if not any(w in t for w in ("technical", "técnico", "tecnico", " ai", " ia")):
-                return not any(k in t for k in PRODUCT_TOO_SENIOR)
+        if tags == ["Product"] and any_word_in(PRODUCT_KEYWORDS, t):
+            if not any_word_in(("technical", "técnico", "tecnico", "ai", "ia"), t):
+                return not any_word_in([k.strip() for k in PRODUCT_TOO_SENIOR], t)
     return True
 
 
@@ -138,7 +155,7 @@ def _fetch_linkedin_html(session: requests.Session, url: str) -> str:
         time.sleep(random.uniform(1.5, 3.0))
         r = session.get(url, headers=_LINKEDIN_HEADERS, timeout=(10, 20), allow_redirects=True)
         if not _is_linkedin_blocked(r):
-            _LINKEDIN_STRIKES = 0
+            _LINKEDIN_STRIKES = max(0, _LINKEDIN_STRIKES - 1)
             return r.text if r.status_code == 200 else ""
         _LINKEDIN_STRIKES += 1
         reason = f"HTTP {r.status_code}" if r.status_code in (429, 999) else "login/authwall"
@@ -203,7 +220,7 @@ def _search_linkedin(session: requests.Session, query: str, lang: str, profile: 
                     job["date_hint"] = (tm.get("datetime") or "")[:10]
                 jobs.append(job)
         except Exception as e:
-            print(f"[LinkedIn] '{query}' @ {location}: {e}")
+            print(f"[LinkedIn] '{query}' @ {location}: {type(e).__name__}")
     return jobs
 
 
@@ -253,20 +270,8 @@ def _search_manfred(page: Page, lang: str = "ES") -> List[Dict]:
 
 
 def _load_watchlist() -> Dict[str, List[str]]:
-    p = ROOT / "ats_watchlist.json"
-    if not p.exists():
-        return {}
-    return json.loads(p.read_text(encoding="utf-8"))
-
-
-def _age_days(iso: str):
-    try:
-        d = datetime.datetime.fromisoformat(iso.replace("Z", "+00:00"))
-        if d.tzinfo is None:
-            d = d.replace(tzinfo=datetime.timezone.utc)
-        return (datetime.datetime.now(datetime.timezone.utc) - d.astimezone(datetime.timezone.utc)).days
-    except Exception:
-        return None
+    data = load_json_safe(ROOT / "ats_watchlist.json", {}, use_backup=False)
+    return data if isinstance(data, dict) else {}
 
 
 def _clean_html_desc(raw_desc: str) -> str:
@@ -346,7 +351,7 @@ def search_ats_boards(max_age_days: int = 21) -> List[Dict]:
                         job["description"] = desc_clean
                     found_company.append(job)
         except Exception as e:
-            print(f"[{ats}] {c}: {e}")
+            print(f"[{ats}] {c}: {type(e).__name__}")
         return found_company
 
     tasks = [(ats, c) for ats, companies in wl.items() if not ats.startswith("_") for c in companies]
@@ -354,6 +359,26 @@ def search_ats_boards(max_age_days: int = 21) -> List[Dict]:
         for res in pool.map(lambda args: _fetch_company(*args), tasks):
             out.extend(res)
     return out
+
+
+_REMOTIVE_SLUGS = {
+    "finance", "marketing", "sales", "product", "design", "operations", "human-resources", "customer-service",
+    "legal", "compliance", "strategy", "account-management", "communications", "writing", "research",
+    "project-management", "supply-chain", "education", "medical",
+}
+
+
+def _wwr_feeds(profile: Dict) -> List[str]:
+    targ = profile.get("targeting") or {}
+    slugs = targ.get("weworkremotely_feeds")
+    if not slugs:
+        if is_tech_profile(profile):
+            slugs = ["remote-programming-jobs", "remote-product-jobs", "remote-devops-sysadmin-jobs"]
+        elif (targ.get("primary_category") or "").lower() in ("finance", "accounting", "legal", "compliance", "operations"):
+            slugs = ["remote-management-and-finance-jobs"]
+        else:
+            slugs = ["remote-management-and-finance-jobs", "remote-sales-and-marketing-jobs", "remote-customer-support-jobs"]
+    return [f"https://weworkremotely.com/categories/{slug}.rss" for slug in slugs]
 
 
 def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
@@ -372,11 +397,12 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
     remotive_cats = targ.get("remotive_categories")
     if not remotive_cats:
         prim = (targ.get("primary_category") or "").lower()
-        tech_prim = prim in ("android", "ios", "cross-platform", "ai", "backend", "frontend", "full-stack", "qa", "devops", "data", "gamedev", "mobile", "software")
-        if tech_prim or targ.get("include_all_tech_fields", False):
-            remotive_cats = ("software-dev", "product", "data", "devops-sysadmin", "qa")
+        if is_tech_profile(profile):
+            remotive_cats = ("software-development", "product", "data", "devops", "qa")
         else:
-            remotive_cats = ("marketing", "customer-support", "product", "business", "sales", "all-others")
+            remotive_cats = tuple(dict.fromkeys(
+                ([prim] if prim in _REMOTIVE_SLUGS else []) + ["business-development", "operations", "all-others"]
+            ))
     for cat in remotive_cats:
         try:
             r = requests.get(f"https://remotive.com/api/remote-jobs?category={cat}&limit=100", headers=headers, timeout=12)
@@ -397,7 +423,7 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
                     job["description"] = desc
                     out.append(job)
         except Exception as e:
-            print(f"[Remotive] {cat}: {e}")
+            print(f"[Remotive] {cat}: {type(e).__name__}")
 
     # 2. RemoteOK JSON API
     try:
@@ -451,14 +477,11 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
             print(f"[Jobicy] {geo}: {e}")
 
     # 4. WeWorkRemotely RSS Feeds
-    for feed in (
-        "https://weworkremotely.com/categories/remote-programming-jobs.rss",
-        "https://weworkremotely.com/categories/remote-product-jobs.rss",
-    ):
+    for feed in _wwr_feeds(profile):
         try:
             r = requests.get(feed, headers=headers, timeout=12)
             if r.status_code == 200:
-                root = ET.fromstring(r.text)
+                root = ET.fromstring(r.content)
                 for item in root.findall(".//item"):
                     raw_title = (item.findtext("title") or "").strip()
                     company, title = raw_title.split(": ", 1) if ": " in raw_title else ("", raw_title)
@@ -550,7 +573,10 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
                     age = _age_days(posted) if posted else None
                     if age is None or age > max_age_days or not is_relevant_title(title):
                         continue
-                    loc = f"{j.get('location') or 'Europe'} (100% remote)"
+                    loc_raw = (j.get("location") or "").strip()
+                    if not loc_raw or not region_re.search(loc_raw):
+                        continue
+                    loc = f"{loc_raw} (100% remote)"
                     desc = _clean_html_desc(j.get("description", ""))
                     job = _job(title, j.get("company_name", ""), loc, j.get("url", ""), "Arbeitnow", "EN")
                     job["date_hint"] = posted[:10]
@@ -559,8 +585,10 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
         except Exception as e:
             print(f"[Arbeitnow]: {e}")
 
-        # Landing.jobs
+        # Landing.jobs (IT-only board)
         try:
+            if not is_tech_profile(profile):
+                raise _SkipSource()
             r = requests.get("https://landing.jobs/api/v1/jobs?limit=50", headers=headers, timeout=12)
             if r.status_code == 200:
                 for j in r.json():
@@ -576,6 +604,8 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
                     company = m_comp.group(1).replace("-", " ").title() if m_comp else "Landing.jobs Partner"
                     locs = j.get("locations") or []
                     loc_str = ", ".join(filter(None, [l.get("city") or l.get("country_code") for l in locs if isinstance(l, dict)])) or "Europe"
+                    if not region_re.search(loc_str):
+                        continue
                     loc = f"{loc_str} (100% remote)"
                     raw_desc = "\n".join(filter(None, [j.get("role_description"), j.get("main_requirements"), j.get("nice_to_have")]))
                     desc = _clean_html_desc(raw_desc)
@@ -586,11 +616,20 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
                     job["date_hint"] = posted[:10]
                     job["description"] = desc
                     out.append(job)
+        except _SkipSource:
+            pass
         except Exception as e:
-            print(f"[Landing.jobs]: {e}")
+            print(f"[Landing.jobs]: {type(e).__name__}")
 
         # GermanTechJobs & SwissDevJobs
-        for platform_name, domain, curr in (("GermanTechJobs", "germantechjobs.de", "EUR"), ("SwissDevJobs", "swissdevjobs.ch", "CHF")):
+        for platform_name, domain, curr, country_label in (
+            ("GermanTechJobs", "germantechjobs.de", "EUR", "Germany"),
+            ("SwissDevJobs", "swissdevjobs.ch", "CHF", "Switzerland"),
+        ):
+            if not is_tech_profile(profile):
+                break
+            if not region_re.search(country_label):
+                continue
             try:
                 r = requests.get(f"https://{domain}/api/jobsLight", headers=headers, timeout=12)
                 if r.status_code != 200:
@@ -614,13 +653,13 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
                         desc_parts.append(f"Salary: {sal_low or ''} - {sal_high or ''} {curr}")
                     if techs:
                         desc_parts.append(f"Stack: {techs}")
-                    job = _job(title, j.get("company", ""), "Europe (100% remote)", url, platform_name, "EN")
+                    job = _job(title, j.get("company", ""), f"{country_label} (100% remote)", url, platform_name, "DE" if domain.endswith(".de") else "EN")
                     job["date_hint"] = posted[:10]
                     if desc_parts:
                         job["description"] = "\n".join(desc_parts)
                     out.append(job)
             except Exception as e:
-                print(f"[{platform_name}]: {e}")
+                print(f"[{platform_name}]: {type(e).__name__}")
 
     return out
 
@@ -631,7 +670,9 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
     out: List[Dict] = []
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     local_file = ROOT / "local_companies.json"
-    local_cfg = json.loads(local_file.read_text(encoding="utf-8")) if local_file.exists() else {}
+    local_cfg = load_json_safe(local_file, {}, use_backup=False)
+    if not isinstance(local_cfg, dict):
+        local_cfg = {}
     country = ((profile.get("location") or {}).get("country") or "").strip()
     city = ((profile.get("location") or {}).get("city") or "").strip()
 
@@ -643,7 +684,7 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
             r = requests.get(f"https://{host}/jobs.rss", headers=headers, timeout=10)
             if r.status_code != 200 or "<rss" not in r.text[:400]:
                 continue
-            root = ET.fromstring(r.text)
+            root = ET.fromstring(r.content)
             for item in root.findall(".//item"):
                 title = (item.findtext("title") or "").strip()
                 link = (item.findtext("link") or "").strip()
@@ -669,7 +710,7 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
                 job["description"] = desc
                 out.append(job)
         except Exception as e:
-            print(f"[Teamtailor] {slug}: {e}")
+            print(f"[Teamtailor] {slug}: {type(e).__name__}")
 
     # 2. SmartRecruiters
     for comp in local_cfg.get("smartrecruiters") or []:
@@ -696,7 +737,7 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
                 job["date_hint"] = posted[:10]
                 out.append(job)
         except Exception as e:
-            print(f"[SmartRecruiters] {comp}: {e}")
+            print(f"[SmartRecruiters] {comp}: {type(e).__name__}")
 
     # 3. Optional Ticjob Spain board
     if is_spain_profile(profile):
@@ -723,7 +764,8 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
                     text = " ".join(card.get_text(" ", strip=True).split())
                     m_date = re.search(r"\b(\d{2})/(\d{2})/(\d{4})\b", text)
                     date_hint = f"{m_date.group(3)}-{m_date.group(2)}-{m_date.group(1)}" if m_date else ""
-                    if not date_hint or (_age_days(date_hint) or 99) > max_age_days:
+                    date_age = _age_days(date_hint)
+                    if date_age is None or date_age > max_age_days:
                         continue
                     text_low = text.lower()
                     if "100% remoto" in text_low or "full remote" in text_low or "teletrabajo (100%)" in text_low or "remoto" in text_low:
@@ -741,7 +783,7 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
                     job["description"] = text[:2000]
                     out.append(job)
             except Exception as e:
-                print(f"[Ticjob] {kw}: {e}")
+                print(f"[Ticjob] {kw}: {type(e).__name__}")
 
     return out
 
@@ -783,6 +825,8 @@ def search_jobs() -> List[Dict]:
     # 2. Optional Spain browser boards (Manfred & Tecnoempleo)
     if is_spain_profile(profile):
         try:
+            from playwright.sync_api import sync_playwright
+
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
                 try:
@@ -812,7 +856,7 @@ def search_jobs() -> List[Dict]:
                 finally:
                     browser.close()
         except Exception as e:
-            print(f"[Search] Browser sources error (continuing): {e}")
+            print(f"[Search] Browser sources error (continuing): {type(e).__name__}")
 
     # 3. Direct ATS boards, remote JSON/RSS feeds, and local company boards
     for name, fn in (

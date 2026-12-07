@@ -70,6 +70,7 @@
     ],
     "exclude_senior_generic_product": false,
     "include_all_tech_fields": false,
+    "allow_junior": false,
     "min_salary": null,
     "currency": "USD"
   },
@@ -80,6 +81,7 @@
   "features": {
     "gmail_sync": true,
     "ai_review": true,
+    "ai_gmail": false,
     "local_city_tab": true,
     "parttime_tab": false,
     "spain_boards": false
