@@ -23,7 +23,7 @@ from job_scout import (
     verify_job_posting_with_playwright,
 )
 from taxonomy import annotate, is_tech_profile
-from utils import any_word_in, atomic_write_json, guess_language, load_json_safe, normalize_url, word_in
+from utils import any_word_in, atomic_write_json, guess_language, load_json_safe, normalize_url, role_matches, word_in
 
 FUZZY_THRESHOLD = 0.90
 SEEN_URLS_FILE = ROOT / "seen_urls.json"
@@ -215,13 +215,7 @@ def _blocked_languages(text: str, spoken: set) -> List[str]:
 
 def _matches_role_list(title_low: str, roles: List[str]) -> bool:
     for r in roles:
-        rl = str(r).strip().lower()
-        if not rl:
-            continue
-        if word_in(rl, title_low):
-            return True
-        words = [w for w in re.findall(r"[\w\+\#&]+", rl) if len(w) > 2]
-        if len(words) >= 2 and all(word_in(w, title_low) for w in words):
+        if role_matches(str(r), title_low):
             return True
     return False
 

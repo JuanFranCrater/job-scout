@@ -35,7 +35,7 @@ from config import (
 )
 from taxonomy import is_tech_profile
 from utils import age_days as _age_days
-from utils import any_word_in, load_json_safe, word_in
+from utils import any_word_in, load_json_safe, role_matches
 
 if TYPE_CHECKING:  # Playwright is only needed for the optional Spain browser boards
     from playwright.sync_api import Page
@@ -110,13 +110,7 @@ def is_relevant_title(title: str) -> bool:
     roles = targ.get("target_roles") or {}
     for tier_list in (roles.get("tier1") or [], roles.get("tier2") or [], roles.get("tier3") or []):
         for role in tier_list:
-            rl = str(role).strip().lower()
-            if not rl:
-                continue
-            if word_in(rl, t):
-                return True
-            words = [w for w in re.findall(r"[\w\+\#&]+", rl) if len(w) > 2]
-            if len(words) >= 2 and all(word_in(w, t) for w in words):
+            if role_matches(str(role), t):
                 return True
 
     # 3. Optional career-pivot tech taxonomy fallback (opt-in via include_all_tech_fields or allowed_taxonomy_tags)

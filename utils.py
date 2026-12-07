@@ -96,6 +96,25 @@ def any_word_in(terms: Iterable[str], text: str) -> bool:
     return any(word_in(t, text) for t in terms)
 
 
+_SHORT_ROLE_TOKENS = {"ai", "ia", "qa", "ml", "bi", "ux", "ui", "pm", "po", "it"}
+
+
+def role_tokens(role: str) -> list:
+    """Significant words of a role name; keeps short discriminating tokens such as 'AI' or 'QA'."""
+    return [w for w in re.findall(r"[\w\+\#&]+", (role or "").lower()) if len(w) > 2 or w in _SHORT_ROLE_TOKENS]
+
+
+def role_matches(role: str, text: str) -> bool:
+    """Whole-phrase match, or every significant word of a multi-word role present in `text`."""
+    role = (role or "").strip().lower()
+    if not role:
+        return False
+    if word_in(role, text):
+        return True
+    words = role_tokens(role)
+    return len(words) >= 2 and all(word_in(w, text) for w in words)
+
+
 def age_days(iso: Optional[str]) -> Optional[int]:
     """Days since an ISO date/datetime string (None when unparseable). 0 means today."""
     if not iso:
