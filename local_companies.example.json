@@ -1,0 +1,9 @@
+{
+  "_comment": "Copy to local_companies.json (gitignored) and add companies that have offices in your city. Keys = ATS type, values = public board slugs.",
+  "greenhouse": [],
+  "ashby": [],
+  "lever": [],
+  "workable": [],
+  "teamtailor": [],
+  "smartrecruiters": []
+}

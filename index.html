@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Job Scout</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#e6e8ee; --mut:#8b93a5; --acc:#4f8cff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; align-items:center; gap:16px; padding:14px 24px; border-bottom:1px solid var(--line); flex-wrap:wrap; }
+  h1 { font-size:18px; margin:0; }
+  main { padding:20px 24px; max-width:1200px; margin:auto; }
+  button, select, input { background:var(--card); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px 10px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--acc); }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+  .spacer { flex:1; }
+  .tabs { display:flex; gap:8px; margin-bottom:16px; flex-wrap:wrap; }
+  .tab.active { background:var(--acc); border-color:var(--acc); color:#fff; }
+  .filters { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:14px; align-items:flex-end; }
+  .filters label { color:var(--mut); font-size:12px; display:flex; flex-direction:column; gap:3px; }
+  table { width:100%; border-collapse:collapse; background:var(--card); border-radius:8px; overflow:hidden; }
+  th, td { padding:9px 12px; text-align:left; border-bottom:1px solid var(--line); }
+  th { color:var(--mut); font-weight:600; font-size:12px; text-transform:uppercase; cursor:pointer; user-select:none; }
+  .badge { padding:2px 8px; border-radius:10px; font-size:12px; white-space:nowrap; }
+  .fit { padding:2px 8px; border-radius:10px; font-size:12px; font-weight:700; white-space:nowrap; }
+  .fit-hi { background:#1f4d2e; } .fit-mid { background:#4a3f1a; } .fit-lo { background:#4a2020; } .fit-na { color:#888; }
+  .fit-details summary { cursor:pointer; list-style:none; } .fit-details summary::-webkit-details-marker { display:none; }
+  .fit-details summary::after { content:" \25BE"; font-size:11px; color:#888; } .fit-details[open] summary::after { content:" \25B4"; }
+  .fit-note { margin-top:6px; max-width:340px; white-space:normal; font-size:12px; line-height:1.4; color:#c9cfdb; }
+  .Applied { background:#1f3a5f; } .InProcess { background:#1f4d2e; color:#b9f6ca; font-weight:600; } .Viewed { background:#4a3f1a; } .Rejected { background:#4a2020; } .Skip { background:#2d2d38; }
+  .cat-primary { background:#143d2b; color:#6ee7b7; border:1px solid #1f5c40; font-weight:600; }
+  .tag-field { background:#1e3a5f; color:#93c5fd; border:1px solid #2d5486; font-weight:600; margin-right:4px; }
+  .lvl-Junior { background:#14532d; color:#86efac; border:1px solid #1f7a42; font-weight:600; }
+  .lvl-Mid { background:#5a4a12; color:#fde68a; border:1px solid #7f6a1e; font-weight:600; }
+  .lvl-Senior { background:#4a1d3d; color:#f9a8d4; border:1px solid #7f2d63; font-weight:600; }
+  .lvl-Unknown { background:#2b2b2b; color:#bbb; border:1px solid #444; font-weight:600; }
+  .cat-other { background:#2e2344; color:#c4b5fd; border:1px solid #453366; font-weight:600; }
+  .tag-freelance { background:#4a1d1d; color:#fca5a5; border:1px solid #7f2d2d; font-weight:700; }
+  .rating-badge { padding:3px 9px; border-radius:6px; font-size:12.5px; font-weight:700; white-space:nowrap; }
+  .rating-high { background:#143d2b; color:#6ee7b7; border:1px solid #227a50; }
+  .rating-mid { background:#423314; color:#fcd34d; border:1px solid #6b521e; }
+  .rating-low { background:#3b1c22; color:#fca5a5; border:1px solid #5c2832; }
+  .fit-box { background:#131720; border-left:3px solid var(--acc); padding:7px 11px; border-radius:4px; font-size:12.5px; color:#b8c2d6; margin:6px 0 8px; }
+  .job { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin-bottom:12px; }
+  .job-top { display:flex; align-items:center; gap:10px; margin-bottom:6px; flex-wrap:wrap; }
+  .platform-badge { display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border-radius:6px; font-size:12px; font-weight:600; background:#222733; color:var(--text); border:1px solid var(--line); }
+  .platform-badge svg { width:14px; height:14px; flex-shrink:0; display:block; }
+  .country-badge { display:inline-flex; align-items:center; gap:5px; padding:3px 8px; border-radius:6px; font-size:12px; font-weight:600; background:#1c2230; color:var(--text); border:1px solid var(--line); white-space:nowrap; }
+  .country-badge img { width:16px; height:12px; border-radius:2px; display:block; object-fit:cover; }
+  .country-badge svg { width:16px; height:16px; display:block; }
+  .country-unknown { background:#2a2418; color:#fcd34d; border:1px dashed #6b521e; }
+  .job h3 { margin:0; font-size:16px; flex:1; }
+  .job .meta { color:var(--mut); font-size:13px; margin-bottom:8px; }
+  .desc { color:#cfd4e0; font-size:13.5px; line-height:1.55; white-space:pre-line; margin:8px 0 4px; }
+  .desc.clamped { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden; }
+  .read-more { background:none; border:none; color:var(--acc); padding:0; font-size:13px; cursor:pointer; margin-bottom:8px; display:inline-block; }
+  .read-more:hover { text-decoration:underline; }
+  .job-footer { display:flex; align-items:center; gap:10px; margin-top:8px; flex-wrap:wrap; }
+  .job.is-saved { border-color:#d97706; box-shadow:0 0 0 1px rgba(217,119,6,.35); }
+  .job.is-applied { opacity:.72; border-color:#1f5c40; }
+  .job.is-hidden { opacity:.5; }
+  .triage-btn { padding:4px 9px; font-size:12px; border-radius:5px; background:#202530; border:1px solid var(--line); color:var(--text); }
+  .triage-btn.active-save { background:#4a3510; border-color:#d97706; color:#fcd34d; font-weight:600; }
+  .triage-btn.active-applied { background:#143d2b; border-color:#227a50; color:#6ee7b7; font-weight:600; }
+  .triage-btn.active-hide { background:#3b1c22; border-color:#7f2d2d; color:#fca5a5; }
+  .kpi-bar { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:10px; margin-bottom:16px; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:10px 14px; cursor:pointer; transition:border-color .15s; }
+  .kpi:hover { border-color:var(--acc); }
+  .kpi .k-val { font-size:20px; font-weight:700; line-height:1.2; }
+  .kpi .k-lbl { font-size:12px; color:var(--mut); margin-top:2px; }
+  .followup-box { background:#131c2b; border:1px solid #263b5e; border-radius:8px; padding:12px 16px; margin-bottom:14px; }
+  .followup-box h3 { margin:0 0 8px; font-size:14px; color:#93c5fd; }
+  .followup-list { display:flex; flex-wrap:wrap; gap:8px; }
+  .followup-chip { background:#1b263b; border:1px solid #2d4266; border-radius:6px; padding:5px 10px; font-size:12.5px; display:inline-flex; align-items:center; gap:6px; }
+  .setup-banner { background:#131c2b; border:1px solid #2b4470; border-radius:8px; padding:16px 20px; margin-bottom:16px; }
+  .setup-banner h2 { margin:0 0 8px; font-size:16px; color:#93c5fd; }
+  .tag-hours { background:#1d3540; color:#67e8f9; border:1px solid #265466; font-weight:600; }
+  .check-lbl { display:flex; flex-direction:row !important; align-items:center; gap:6px !important; padding:7px 2px; color:var(--text) !important; font-size:13px !important; cursor:pointer; }
+  a { color:var(--acc); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  .empty { color:var(--mut); padding:30px; text-align:center; }
+  .count { color:var(--mut); }
+  code { background:var(--card); padding:1px 6px; border-radius:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Job Scout</h1>
+  <span id="status" class="count"></span>
+  <span class="spacer"></span>
+  <span class="count">Scan: <code>run.bat</code> (Windows) / <code>./run.sh</code> (macOS/Linux)</span>
+  <button id="reload" class="primary">Refresh data</button>
+</header>
+<main>
+  <div id="setupBanner"></div>
+  <div id="kpiBar" class="kpi-bar"></div>
+  <div class="tabs">
+    <button class="tab active" data-tab="jobs">New offers <span id="nJobs" class="count"></span></button>
+    <button class="tab" data-tab="local" id="tabLocal" style="display:none"><span id="lblLocal">📍 Local IT</span> <span id="nLocal" class="count"></span></button>
+    <button class="tab" data-tab="parttime" id="tabParttime" style="display:none">⏱️ Part-Time <span id="nParttime" class="count"></span></button>
+    <button class="tab" data-tab="tracker">Tracked applications <span id="nTracker" class="count"></span></button>
+  </div>
+
+  <section id="parttimeView" style="display:none">
+    <div class="filters">
+      <label>Search <input id="pSearch" placeholder="Role, company, zone..."></label>
+      <label>Sector <select id="pSector"><option value="">All sectors</option></select></label>
+      <label>Source <select id="pSource"><option value="">All sources</option></select></label>
+      <label>Freshness
+        <select id="pFresh">
+          <option value="0">All dates (≤14d)</option>
+          <option value="2">⚡ Last 48h</option>
+          <option value="7">Last 7 days</option>
+        </select>
+      </label>
+      <label>Triage
+        <select id="pTriage">
+          <option value="active">Active (hide dismissed/applied)</option>
+          <option value="saved">★ Shortlisted</option>
+          <option value="applied">✓ Marked applied</option>
+          <option value="hidden">✕ Dismissed</option>
+          <option value="all">All</option>
+        </select>
+      </label>
+      <label>Sort by
+        <select id="pSort">
+          <option value="score">Best fit (High → Low)</option>
+          <option value="date">Date posted (Newest)</option>
+          <option value="company">Company (A → Z)</option>
+        </select>
+      </label>
+      <label class="check-lbl"><input type="checkbox" id="pHideComm" checked> Hide Commission-only</label>
+      <button id="pClear">Reset filters</button>
+      <span id="pStatus" class="count"></span>
+    </div>
+    <div id="parttimeList"></div>
+  </section>
+
+  <section id="localView" style="display:none">
+    <div class="filters">
+      <label>Search <input id="mSearch" placeholder="Company, title..."></label>
+      <label>Field <select id="mTag"><option value="">All fields</option></select></label>
+      <label>Level
+        <select id="mLevel"><option value="">All levels</option><option>Junior</option><option>Mid</option><option>Senior</option><option>Unknown</option></select>
+      </label>
+      <label>Min Rating
+        <select id="mMinScore"><option value="0">All ratings (0+)</option><option value="5">≥ 5.0</option><option value="7">≥ 7.0</option><option value="8">≥ 8.0</option></select>
+      </label>
+      <label>Triage
+        <select id="mTriage">
+          <option value="active">Active (hide dismissed/applied)</option>
+          <option value="saved">★ Shortlisted</option>
+          <option value="applied">✓ Marked applied</option>
+          <option value="hidden">✕ Dismissed</option>
+          <option value="all">All</option>
+        </select>
+      </label>
+      <label>Sort by
+        <select id="mSort"><option value="score">Rating (High → Low)</option><option value="date">Date posted (Newest)</option><option value="company">Company (A → Z)</option></select>
+      </label>
+      <button id="mClear">Reset filters</button>
+      <span id="mStatus" class="count"></span>
+    </div>
+    <div id="localList"></div>
+  </section>
+
+  <section id="jobsView">
+    <div class="filters">
+      <label>Search
+        <input id="fJobSearch" placeholder="Company, title, stack...">
+      </label>
+      <label>Position
+        <select id="fJobCat">
+          <option value="">All positions</option>
+          <option value="__PRIMARY__" id="optPrimaryCat">Primary</option>
+          <option value="Other">Other</option>
+        </select>
+      </label>
+      <label>Field
+        <select id="fJobTag"><option value="">All fields</option></select>
+      </label>
+      <label>Level
+        <select id="fJobLevel">
+          <option value="">All levels</option>
+          <option>Junior</option><option>Mid</option><option>Senior</option><option>Unknown</option>
+        </select>
+      </label>
+      <label>Min Rating (0–10)
+        <select id="fMinScore">
+          <option value="0">All ratings (0+)</option>
+          <option value="5">≥ 5.0 / 10</option>
+          <option value="7">≥ 7.0 / 10 (Good match)</option>
+          <option value="7.5">≥ 7.5 / 10 (High fit)</option>
+          <option value="8">≥ 8.0 / 10 (Strong match)</option>
+        </select>
+      </label>
+      <label>Freshness
+        <select id="fJobFresh">
+          <option value="0">All dates</option>
+          <option value="2">⚡ Last 48h (best reply rate)</option>
+          <option value="7">Last 7 days</option>
+        </select>
+      </label>
+      <label>Country
+        <select id="fJobCountry"><option value="">All countries</option></select>
+      </label>
+      <label>Triage
+        <select id="fJobTriage">
+          <option value="active">Active (hide dismissed/applied)</option>
+          <option value="saved">★ Shortlisted</option>
+          <option value="applied">✓ Marked applied</option>
+          <option value="hidden">✕ Dismissed</option>
+          <option value="all">All</option>
+        </select>
+      </label>
+      <label>Sort by
+        <select id="fJobSort">
+          <option value="score">Rating (High → Low)</option>
+          <option value="date">Date posted (Newest)</option>
+        </select>
+      </label>
+      <label class="check-lbl"><input type="checkbox" id="fHideFreelance" checked> Hide Freelance</label>
+      <label class="check-lbl"><input type="checkbox" id="fHideIneligible" checked> Hide AI-ineligible</label>
+      <button id="fJobClear">Reset filters</button>
+    </div>
+    <div id="jobsList"></div>
+  </section>
+
+  <section id="trackerView" style="display:none">
+    <div id="followupPanel"></div>
+    <div class="filters">
+      <label>Position
+        <select id="fTrackerCat">
+          <option value="">All</option>
+          <option value="__PRIMARY__" id="optTrackerPrimary">Primary</option>
+          <option value="Other">Other</option>
+        </select>
+      </label>
+      <label>Status
+        <select id="fStatus"><option value="">All</option></select>
+      </label>
+      <label>Company
+        <input id="fCompany" placeholder="Search company...">
+      </label>
+      <label>Date field
+        <select id="fField"><option value="date_applied">Applied</option><option value="last_update_date">Last update</option></select>
+      </label>
+      <label>From <input type="date" id="fFrom"></label>
+      <label>To <input type="date" id="fTo"></label>
+      <button id="fClear">Clear</button>
+    </div>
+    <table>
+      <thead><tr>
+        <th data-sort="company_name">Company</th><th data-sort="role_title">Role</th>
+        <th data-sort="date_applied">Applied</th><th data-sort="last_update_date">Last update</th>
+        <th data-sort="source_portal">Portal</th><th data-sort="status">Status</th><th data-sort="language">Lang</th><th data-sort="fit_score">Fit</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+</main>
+
+<!-- data.js is generated by job_scout.py (window.JOB_SCOUT_DATA); works from file:// with no server. -->
+<script src="data.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const safeUrl = u => { const s = String(u ?? "").trim(); return /^https?:\/\//i.test(s) ? esc(s) : "#"; };
+let tracker = [], allJobs = [], localJobs = [], parttimeJobs = [], cfg = {}, sort = { key: "last_update_date", dir: -1 };
+
+const PLATFORM_ICONS = {
+  linkedin: `<svg viewBox="0 0 24 24" fill="#0A66C2" aria-hidden="true"><path d="M19 3a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h14m-.5 15.5v-5.3a3.26 3.26 0 0 0-3.26-3.26c-.85 0-1.84.52-2.28 1.3v-1.11h-2.79v8.37h2.79v-4.93c0-.77.62-1.4 1.39-1.4a1.4 1.4 0 0 1 1.4 1.4v4.93h2.75M6.88 8.56a1.68 1.68 0 0 0 1.68-1.68c0-.93-.75-1.69-1.68-1.69a1.69 1.69 0 0 0-1.69 1.69c0 .93.76 1.68 1.69 1.68m1.39 9.94v-8.37H5.5v8.37h2.77z"/></svg>`,
+  manfred: `<svg viewBox="0 0 24 24" fill="#7C5CFF" aria-hidden="true"><path d="M4 4h4l4 7 4-7h4v16h-3.5V10.5L13 17h-2L7.5 10.5V20H4V4z"/></svg>`,
+  greenhouse: `<svg viewBox="0 0 24 24" fill="#24A148" aria-hidden="true"><path d="M12 2C7.5 2 4 5.5 4 10c0 5.25 8 12 8 12s8-6.75 8-12c0-4.5-3.5-8-8-8zm0 11a3 3 0 1 1 0-6 3 3 0 0 1 0 6z"/></svg>`,
+  ashby: `<svg viewBox="0 0 24 24" fill="#FF6B4A" aria-hidden="true"><path d="M12 3L3 21h4.2l1.9-4h5.8l1.9 4H21L12 3zm-1.5 10.5L12 9.8l1.5 3.7h-3z"/></svg>`,
+  lever: `<svg viewBox="0 0 24 24" fill="#00B4D8" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>`,
+  remotive: `<svg viewBox="0 0 24 24" fill="#10B981" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm1 14.93V14h-2v2.93A8 8 0 0 1 4.07 11H7V9H4.07A8 8 0 0 1 11 4.07V7h2V4.07A8 8 0 0 1 19.93 9H17v2h2.93A8 8 0 0 1 13 16.93z"/></svg>`,
+  remoteok: `<svg viewBox="0 0 24 24" fill="#F43F5E" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>`,
+  jobicy: `<svg viewBox="0 0 24 24" fill="#38BDF8" aria-hidden="true"><path d="M12 2L2 7l10 5 10-5-10-5zm0 7.5l-10-5v7l10 5 10-5v-7l-10 5z"/></svg>`,
+  weworkremotely: `<svg viewBox="0 0 24 24" fill="#F59E0B" aria-hidden="true"><path d="M3 6h18v12H3V6zm2 2v8h14V8H5z"/></svg>`,
+  arbeitnow: `<svg viewBox="0 0 24 24" fill="#A855F7" aria-hidden="true"><path d="M12 2l9 4.9V17L12 22l-9-4.9V7L12 2z"/></svg>`,
+  "landing.jobs": `<svg viewBox="0 0 24 24" fill="#06B6D4" aria-hidden="true"><path d="M12 2L4 7v10l8 5 8-5V7l-8-5z"/></svg>`,
+  workingnomads: `<svg viewBox="0 0 24 24" fill="#EC4899" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>`,
+  teamtailor: `<svg viewBox="0 0 24 24" fill="#EC4899" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm-2 14.5v-9l6 4.5-6 4.5z"/></svg>`,
+  smartrecruiters: `<svg viewBox="0 0 24 24" fill="#22C55E" aria-hidden="true"><path d="M12 2L3 7v10l9 5 9-5V7l-9-5z"/></svg>`,
+  default: `<svg viewBox="0 0 24 24" fill="#8b93a5" aria-hidden="true"><path d="M10 4H14A2 2 0 0 1 16 6V8H20A2 2 0 0 1 22 10V19A2 2 0 0 1 20 21H4A2 2 0 0 1 2 19V10A2 2 0 0 1 4 8H8V6A2 2 0 0 1 10 4M14 8V6H10V8H14Z"/></svg>`
+};
+
+function primaryCat() { return cfg.primary_category || "Primary"; }
+function localCityName() { return cfg.city || "Local"; }
+
+function platformBadge(source) {
+  const key = String(source || "").toLowerCase();
+  const icon = PLATFORM_ICONS[key] || PLATFORM_ICONS.default;
+  return `<span class="platform-badge" title="Source: ${esc(source)}">${icon}<span>${esc(source || "Direct")}</span></span>`;
+}
+
+function cleanLocation(loc) {
+  return String(loc || "").replace(/^VER OFERTA\s*/i, "").replace(/\s+/g, " ").trim().slice(0, 100);
+}
+
+function stripHtml(raw) {
+  return String(raw || "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|li|ul|h[1-6])>/gi, "\n")
+    .replace(/<li>/gi, "• ")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"')
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function getJobCategory(j) {
+  if (j.category) return j.category;
+  const kws = (cfg.primary_category_keywords || [primaryCat().toLowerCase()]).filter(Boolean);
+  const t = String(j.title || j.role_title || "").toLowerCase();
+  if (kws.some(k => t.includes(String(k).toLowerCase()))) return primaryCat();
+  return "Other";
+}
+
+function isFreelance(j) {
+  if (j.is_freelance === true) return true;
+  const src = String(j.source || "").toLowerCase();
+  const comp = String(j.company || "").toLowerCase();
+  if (["freelancermap", "toptal", "malt"].includes(src) || ["lemon.io", "toptal", "freelancermap b2b"].includes(comp)) return true;
+  const text = `${j.title || ""} ${j.location || ""} ${j.description || ""}`;
+  return /\b(freelance|freelancer|autónomo|autonomo|b2b\s+contract|contractor\s+role|independent\s+contractor|contrato\s+mercantil|por\s+cuenta\s+propia|c2c|1099|commission-based)\b/i.test(text);
+}
+
+function getJobScore(j) {
+  const allowFl = cfg.work_model && cfg.work_model.allow_freelance;
+  if (!allowFl && isFreelance(j)) return 0.0;
+  if (typeof j.match_score === "number") return j.match_score;
+  return getJobCategory(j) === primaryCat() ? 7.5 : 5.0;
+}
+
+function ratingBadge(score, freelance = false, check = false) {
+  const allowFl = cfg.work_model && cfg.work_model.allow_freelance;
+  const disqFl = freelance && !allowFl;
+  const s = Number(score).toFixed(1) + ((disqFl || check) ? "*" : "");
+  const cls = disqFl ? "rating-low" : (score >= 7.5 ? "rating-high" : score >= 5.0 ? "rating-mid" : "rating-low");
+  const tip = disqFl ? "* Disqualified: Freelance / B2B Contractor offer" : check ? "* Work model ambiguous — please verify manually" : "Match rating vs your profile (0–10)";
+  return `<span class="rating-badge ${cls}" title="${esc(tip)}">★ ${s} / 10</span>`;
+}
+
+function categoryBadge(cat) {
+  const cls = cat === primaryCat() ? "cat-primary" : "cat-other";
+  return `<span class="badge ${cls}">${esc(cat)}</span>`;
+}
+
+const ALL_TAGS = ["Android","iOS","Cross-platform","AI","Backend","Full-stack","QA","DevOps","Product","Solutions","GameDev"];
+function tagBadges(j) { return (j.tags || []).map(t => `<span class="badge tag-field">${esc(t)}</span>`).join(""); }
+function levelBadge(j) { const l = j.level || "Unknown"; return `<span class="badge lvl-${esc(l)}" title="Seniority detected from title/description">${esc(l)}</span>`; }
+function freelanceBadge(freelance) { return freelance ? `<span class="badge tag-freelance" title="Freelance / Contractor role">⚠️ Freelance</span>` : ""; }
+
+function aiVerdictBadge(j) {
+  if (!j.ai_verified) return "";
+  const wm = j.ai_work_model || "unclear";
+  const langBad = j.ai_language_ok === false;
+  const city = localCityName();
+  let b = "";
+  if (wm === "remote_eligible") b += `<span class="badge cat-primary" title="AI confirmed: Eligible 100% remote">🤖 Remote OK</span>`;
+  else if (wm === "local_city_ok") b += `<span class="badge cat-primary" title="AI confirmed: Eligible local role in ${esc(city)}">🤖 ${esc(city)} OK</span>`;
+  else if (wm === "remote_other_region") b += `<span class="badge tag-freelance" title="AI flagged: Remote restricted to another region">🤖 Wrong Region</span>`;
+  else if (wm === "hybrid_outside_city") b += `<span class="badge tag-freelance" title="AI flagged: Hybrid outside your preferred city/model">🤖 Hybrid (Other)</span>`;
+  else if (wm === "onsite_outside_city") b += `<span class="badge tag-freelance" title="AI flagged: On-site outside your preferred city/model">🤖 On-site (Other)</span>`;
+  else b += `<span class="badge lvl-Mid" title="AI checked: Work model still unclear">🤖 Check Remote</span>`;
+  if (langBad) b += ` <span class="badge tag-freelance" title="AI flagged: Requires a language not in your profile">🤖 Lang Blocker</span>`;
+  return b;
+}
+
+const UNKNOWN_COUNTRY = { code: "?", name: "Unknown", flag: "🏳️?" };
+function getCountries(j) {
+  return (Array.isArray(j.countries) && j.countries.length) ? j.countries : [UNKNOWN_COUNTRY];
+}
+
+const UNKNOWN_FLAG_SVG = `<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3v18" stroke="#fcd34d" stroke-width="2" stroke-linecap="round"/><path d="M6 4h12l-2.5 4L18 12H6z" fill="#6b521e" stroke="#fcd34d" stroke-width="1.2" stroke-linejoin="round"/><text x="11.6" y="10.6" font-size="7.5" font-weight="700" text-anchor="middle" fill="#fff" font-family="system-ui,sans-serif">?</text></svg>`;
+
+function countryBadges(j) {
+  return getCountries(j).map(c => {
+    if (!c.code || c.code === "?") {
+      return `<span class="country-badge country-unknown" title="Country not specified">${UNKNOWN_FLAG_SVG}<span>Unknown</span></span>`;
+    }
+    const code = String(c.code).toLowerCase().replace(/[^a-z]/g, "");
+    if (!code) {
+      return `<span class="country-badge country-unknown" title="Country not specified">${UNKNOWN_FLAG_SVG}<span>Unknown</span></span>`;
+    }
+    return `<span class="country-badge" title="Country: ${esc(c.name)}"><img src="https://flagcdn.com/w40/${code}.png" alt="${code.toUpperCase()}" loading="lazy" onerror="this.replaceWith(document.createTextNode('${code.toUpperCase()}'))"><span>${esc(c.name)}</span></span>`;
+  }).join("");
+}
+
+const TRIAGE_KEY = "job_scout_triage_v1";
+let triage = {};
+try { triage = JSON.parse(localStorage.getItem(TRIAGE_KEY) || "{}"); } catch { triage = {}; }
+function saveTriage() { try { localStorage.setItem(TRIAGE_KEY, JSON.stringify(triage)); } catch {} }
+function jobId(j) { return j.final_url || j.url || `${j.company}|${j.title}`; }
+function getTriage(j) { return triage[jobId(j)] || ""; }
+function setTriage(id, state) {
+  if (triage[id] === state) delete triage[id];
+  else triage[id] = state;
+  saveTriage();
+  renderKPIs();
+  renderJobs();
+  renderLocal();
+  renderParttime();
+}
+function isFreshDays(dateStr, maxDays) {
+  if (!maxDays || !dateStr || !/^\d{4}-\d{2}-\d{2}/.test(dateStr)) return !maxDays;
+  const dt = new Date(dateStr.slice(0, 10) + "T00:00:00");
+  const diff = (Date.now() - dt.getTime()) / 86400000;
+  return diff >= -1 && diff <= maxDays;
+}
+function matchesTriage(j, mode) {
+  const st = getTriage(j);
+  if (mode === "all") return true;
+  if (mode === "active") return st !== "hidden" && st !== "applied";
+  return st === mode;
+}
+function recruiterSearchUrl(company) {
+  const q = encodeURIComponent(`(Recruiter OR "Talent Acquisition" OR "Engineering Manager") "${company}"`);
+  return `https://www.linkedin.com/search/results/people/?keywords=${q}`;
+}
+function switchTab(tab) {
+  document.querySelectorAll(".tab").forEach(x => x.classList.toggle("active", x.dataset.tab === tab));
+  $("#jobsView").style.display = tab === "jobs" ? "" : "none";
+  $("#localView").style.display = tab === "local" ? "" : "none";
+  $("#parttimeView").style.display = tab === "parttime" ? "" : "none";
+  $("#trackerView").style.display = tab === "tracker" ? "" : "none";
+}
+
+function renderKPIs() {
+  const allowFl = cfg.work_model && cfg.work_model.allow_freelance;
+  const activeJobs = allJobs.filter(j => (allowFl || !isFreelance(j)) && matchesTriage(j, "active"));
+  const highFit = activeJobs.filter(j => getJobScore(j) >= 7.5).length;
+  const fresh48 = activeJobs.filter(j => isFreshDays(j.date_posted, 2)).length;
+  const primCnt = activeJobs.filter(j => getJobCategory(j) === primaryCat()).length;
+  const localActive = localJobs.filter(j => (allowFl || !isFreelance(j)) && matchesTriage(j, "active")).length;
+  const parttimeActive = parttimeJobs.filter(j => !j.commission_heavy && matchesTriage(j, "active")).length;
+  const warmLeads = tracker.filter(t => t.status === "In process" || t.status === "Viewed").length;
+  const showLocal = (cfg.features && cfg.features.local_city_tab) || localJobs.length > 0;
+  const showPt = (cfg.features && cfg.features.parttime_tab) || parttimeJobs.length > 0;
+
+  $("#kpiBar").innerHTML = `
+    <div class="kpi" id="kpiHighFit"><div class="k-val" style="color:#6ee7b7">🔥 ${highFit}</div><div class="k-lbl">High-fit offers (≥ 7.5)</div></div>
+    <div class="kpi" id="kpiFresh"><div class="k-val" style="color:#fcd34d">⚡ ${fresh48}</div><div class="k-lbl">Posted in last 48h</div></div>
+    <div class="kpi" id="kpiPrimary"><div class="k-val" style="color:#93c5fd">🎯 ${primCnt}</div><div class="k-lbl">${esc(primaryCat())} active</div></div>
+    ${showLocal ? `<div class="kpi" id="kpiLocal"><div class="k-val" style="color:#f9a8d4">📍 ${localActive}</div><div class="k-lbl">${esc(localCityName())} IT active</div></div>` : ""}
+    ${showPt ? `<div class="kpi" id="kpiParttime"><div class="k-val" style="color:#67e8f9">⏱️ ${parttimeActive}</div><div class="k-lbl">Part-Time active</div></div>` : ""}
+    <div class="kpi" id="kpiWarm"><div class="k-val" style="color:#c4b5fd">👀 ${warmLeads}</div><div class="k-lbl">Warm leads (In process / Viewed)</div></div>
+  `;
+  $("#kpiHighFit").onclick = () => { switchTab("jobs"); $("#fJobClear").click(); $("#fMinScore").value = "7.5"; renderJobs(); };
+  $("#kpiFresh").onclick = () => { switchTab("jobs"); $("#fJobClear").click(); $("#fJobFresh").value = "2"; renderJobs(); };
+  $("#kpiPrimary").onclick = () => { switchTab("jobs"); $("#fJobClear").click(); $("#fJobCat").value = primaryCat(); renderJobs(); };
+  if ($("#kpiLocal")) $("#kpiLocal").onclick = () => { switchTab("local"); };
+  if ($("#kpiParttime")) $("#kpiParttime").onclick = () => { switchTab("parttime"); };
+  $("#kpiWarm").onclick = () => { switchTab("tracker"); $("#fClear").click(); $("#fStatus").value = tracker.some(t => t.status === "In process") ? "In process" : "Viewed"; renderTracker(); };
+}
+
+function renderFollowups() {
+  const inProc = tracker.filter(t => t.status === "In process").sort((a, b) => String(b.last_update_date).localeCompare(String(a.last_update_date)));
+  const viewed = tracker.filter(t => t.status === "Viewed").sort((a, b) => String(b.last_update_date).localeCompare(String(a.last_update_date))).slice(0, 10);
+  if (!inProc.length && !viewed.length) { $("#followupPanel").innerHTML = ""; return; }
+  const chip = (t, cls) => `<span class="followup-chip"><span class="badge ${cls}">${esc(t.status)}</span><strong>${esc(t.company_name)}</strong> <span class="count">${esc(t.last_update_date)}</span> <a href="${recruiterSearchUrl(t.company_name)}" target="_blank" rel="noopener">Find recruiter ↗</a></span>`;
+  $("#followupPanel").innerHTML = `
+    <div class="followup-box">
+      <h3>🎯 Warm leads to prioritize &amp; follow up on LinkedIn (${inProc.length} In process · ${viewed.length} Viewed)</h3>
+      <div class="followup-list">
+        ${inProc.map(t => chip(t, "InProcess")).join("")}
+        ${viewed.map(t => chip(t, "Viewed")).join("")}
+      </div>
+    </div>`;
+}
+
+function load() {
+  const data = window.JOB_SCOUT_DATA || null;
+  if (!data) {
+    $("#setupBanner").innerHTML = `
+      <div class="setup-banner">
+        <h2>👋 Welcome to Job Scout!</h2>
+        <p>No scan data (<code>data.js</code>) found yet. Complete setup in two steps:</p>
+        <ol>
+          <li>Run <code>python setup_wizard.py</code> (or ask your AI coding assistant to follow <code>AI_SETUP_GUIDE.md</code>) to load your CV, location, and Remote/Hybrid/On-site preferences.</li>
+          <li>Run <code>python job_scout.py</code> (or double-click <code>run.bat</code> / run <code>./run.sh</code>), then click <strong>Refresh data</strong>.</li>
+        </ol>
+      </div>`;
+    $("#status").textContent = "Waiting for first scan";
+    return;
+  }
+
+  cfg = data.config || {};
+  tracker = data.tracker || [];
+  allJobs = data.jobs || [];
+  localJobs = data.local_jobs || [];
+  parttimeJobs = data.parttime_jobs || [];
+
+  // Dynamic primary category labels
+  $("#optPrimaryCat").value = primaryCat();
+  $("#optPrimaryCat").textContent = primaryCat();
+  $("#optTrackerPrimary").value = primaryCat();
+  $("#optTrackerPrimary").textContent = primaryCat();
+
+  // Dynamic Freelance filter default
+  if (cfg.work_model && cfg.work_model.allow_freelance) {
+    $("#fHideFreelance").checked = false;
+  }
+
+  // Dynamic tabs visibility
+  const showLocal = (cfg.features && cfg.features.local_city_tab) || localJobs.length > 0;
+  const showPt = (cfg.features && cfg.features.parttime_tab) || parttimeJobs.length > 0;
+  $("#tabLocal").style.display = showLocal ? "" : "none";
+  $("#lblLocal").textContent = `📍 ${localCityName()} IT`;
+  $("#tabParttime").style.display = showPt ? "" : "none";
+
+  $("#mTag").innerHTML = '<option value="">All fields</option>' + ALL_TAGS.map(t => `<option value="${t}">${t} (${localJobs.filter(j => (j.tags || []).includes(t)).length})</option>`).join("");
+  $("#mStatus").textContent = data.local_generated_at ? `${localCityName()} refreshed: ${data.local_generated_at.replace("T", " ")}` : "";
+  const ptSectors = [...new Set(parttimeJobs.map(j => j.sector || "Other"))].sort();
+  $("#pSector").innerHTML = '<option value="">All sectors</option>' + ptSectors.map(s => `<option value="${esc(s)}">${esc(s)} (${parttimeJobs.filter(j => (j.sector || "Other") === s).length})</option>`).join("");
+  const ptSources = [...new Set(parttimeJobs.map(j => j.source || "Direct"))].sort();
+  $("#pSource").innerHTML = '<option value="">All sources</option>' + ptSources.map(s => `<option value="${esc(s)}">${esc(s)} (${parttimeJobs.filter(j => (j.source || "Direct") === s).length})</option>`).join("");
+  $("#pStatus").textContent = data.parttime_generated_at ? `Part-Time refreshed: ${data.parttime_generated_at.replace("T", " ")}` : "";
+  $("#status").textContent = data.generated_at ? `Last scan: ${data.generated_at.replace("T", " ")}` : "No scan yet";
+
+  const countryMap = new Map();
+  allJobs.forEach(j => getCountries(j).forEach(c => countryMap.set(c.code || "?", c.name || "Unknown")));
+  const countryOpts = [...countryMap.entries()].sort((a, b) => (a[0] === "?") - (b[0] === "?") || a[1].localeCompare(b[1]));
+  $("#fJobCountry").innerHTML = '<option value="">All countries</option>' +
+    countryOpts.map(([code, name]) => `<option value="${esc(code)}">${code === "?" ? "? Unknown" : esc(name)} (${allJobs.filter(j => getCountries(j).some(c => (c.code || "?") === code)).length})</option>`).join("");
+  $("#fJobTag").innerHTML = '<option value="">All fields</option>' + ALL_TAGS.map(t => `<option value="${t}">${t} (${allJobs.filter(j => (j.tags || []).includes(t)).length})</option>`).join("");
+
+  renderKPIs();
+  renderLocal();
+  renderParttime();
+  renderJobs();
+  const statuses = [...new Set(tracker.map(t => t.status))].sort();
+  $("#fStatus").innerHTML = '<option value="">All</option>' + statuses.map(s => `<option>${esc(s)}</option>`).join("");
+  renderFollowups();
+  renderTracker();
+}
+
+function renderJobs() {
+  const q = $("#fJobSearch").value.trim().toLowerCase();
+  const catFilter = $("#fJobCat").value;
+  const minScore = parseFloat($("#fMinScore").value || "0");
+  const freshDays = parseInt($("#fJobFresh").value || "0", 10);
+  const sortMode = $("#fJobSort").value;
+  const countryFilter = $("#fJobCountry").value;
+  const tagFilter = $("#fJobTag").value, levelFilter = $("#fJobLevel").value;
+  const triageMode = $("#fJobTriage").value;
+  const hideFreelance = $("#fHideFreelance").checked;
+  const hideIneligible = $("#fHideIneligible").checked;
+
+  const filtered = allJobs
+    .map(j => ({ ...j, _cat: getJobCategory(j), _freelance: isFreelance(j), _score: getJobScore(j) }))
+    .filter(j =>
+      (!hideFreelance || !j._freelance) &&
+      (!hideIneligible || !j.ai_ineligible) &&
+      matchesTriage(j, triageMode) &&
+      (!freshDays || isFreshDays(j.date_posted, freshDays)) &&
+      (!catFilter || j._cat === catFilter) &&
+      (!tagFilter || (j.tags || []).includes(tagFilter)) &&
+      (!levelFilter || (j.level || "Unknown") === levelFilter) &&
+      j._score >= minScore &&
+      (!countryFilter || getCountries(j).some(c => (c.code || "?") === countryFilter)) &&
+      (!q || `${j.company} ${j.title} ${j.location} ${(j.description || "").slice(0, 800)}`.toLowerCase().includes(q))
+    );
+
+  filtered.sort((a, b) => {
+    const aSaved = getTriage(a) === "saved" ? 1 : 0, bSaved = getTriage(b) === "saved" ? 1 : 0;
+    if (aSaved !== bSaved) return bSaved - aSaved;
+    if (sortMode === "date") return String(b.date_posted || "").localeCompare(String(a.date_posted || ""));
+    if (a._freelance !== b._freelance && !(cfg.work_model && cfg.work_model.allow_freelance)) return a._freelance ? 1 : -1;
+    return b._score - a._score;
+  });
+
+  $("#nJobs").textContent = `(${filtered.length}/${allJobs.length})`;
+  $("#jobsList").innerHTML = filtered.length ? filtered.map((j, idx) => jobCard(j, "desc-" + idx)).join("") : '<div class="empty">No offers match the current filters.</div>';
+  wireCardActions();
+}
+
+function jobCard(j, descId) {
+  const desc = stripHtml(j.description);
+  const hasDesc = desc.length > 0;
+  const isLong = desc.length > 220 || desc.split("\n").length > 3;
+  const id = jobId(j);
+  const st = getTriage(j);
+  const cls = st === "saved" ? "is-saved" : st === "applied" ? "is-applied" : st === "hidden" ? "is-hidden" : "";
+  const freshTag = isFreshDays(j.date_posted, 2) ? `<span class="badge lvl-Junior" title="Posted within the last 48 hours">⚡ New</span>` : "";
+  return `
+    <div class="job ${cls}">
+      <div class="job-top">
+        ${platformBadge(j.source)}
+        ${freshTag}
+        ${aiVerdictBadge(j)}
+        ${categoryBadge(j._cat)}
+        ${freelanceBadge(j._freelance)}
+        ${countryBadges(j)}
+        <h3>${esc(j.company ? `${j.company} — ${j.title}` : j.title)}</h3>
+        ${ratingBadge(j._score, j._freelance, j.needs_check)}
+        ${levelBadge(j)} ${tagBadges(j)}
+        <span class="badge Skip">${esc(j.language)}</span>
+      </div>
+      <div class="meta">${esc(cleanLocation(j.location))} · Posted: ${esc(j.date_posted)} · Salary: ${esc(j.salary)}</div>
+      ${j.fit_summary ? `<div class="fit-box"><strong>Match analysis:</strong> ${esc(j.fit_summary)}</div>` : ""}
+      ${hasDesc ? `
+        <div class="desc ${isLong ? "clamped" : ""}" id="${descId}">${esc(desc)}</div>
+        ${isLong ? `<button type="button" class="read-more" data-target="${descId}">Read more</button>` : ""}
+      ` : `<div class="meta">No description preview available.</div>`}
+      <div class="job-footer">
+        <a href="${safeUrl(j.final_url || j.url)}" target="_blank" rel="noopener noreferrer">Open posting ↗</a>
+        ${j.company ? `<a href="${recruiterSearchUrl(j.company)}" target="_blank" rel="noopener">Find recruiter ↗</a>` : ""}
+        <span class="spacer"></span>
+        <button type="button" class="triage-btn ${st === "saved" ? "active-save" : ""}" data-id="${esc(id)}" data-act="saved">${st === "saved" ? "★ Shortlisted" : "☆ Shortlist"}</button>
+        <button type="button" class="triage-btn ${st === "applied" ? "active-applied" : ""}" data-id="${esc(id)}" data-act="applied">${st === "applied" ? "✓ Applied" : "Mark applied"}</button>
+        <button type="button" class="triage-btn ${st === "hidden" ? "active-hide" : ""}" data-id="${esc(id)}" data-act="hidden">${st === "hidden" ? "↺ Restore" : "✕ Hide"}</button>
+      </div>
+    </div>`;
+}
+
+function wireCardActions() {
+  document.querySelectorAll(".read-more").forEach(btn => {
+    btn.onclick = () => {
+      const el = document.getElementById(btn.dataset.target);
+      const collapsed = el.classList.toggle("clamped");
+      btn.textContent = collapsed ? "Read more" : "Show less";
+    };
+  });
+  document.querySelectorAll(".triage-btn").forEach(btn => {
+    btn.onclick = () => setTriage(btn.dataset.id, btn.dataset.act);
+  });
+}
+
+function renderLocal() {
+  const tagF = $("#mTag").value, lvlF = $("#mLevel").value, minS = parseFloat($("#mMinScore").value || "0");
+  const q = $("#mSearch").value.trim().toLowerCase(), sortMode = $("#mSort").value, triageMode = $("#mTriage").value;
+  const list = localJobs
+    .map(j => ({ ...j, _cat: getJobCategory(j), _freelance: isFreelance(j), _score: getJobScore(j) }))
+    .filter(j => matchesTriage(j, triageMode) && (!tagF || (j.tags || []).includes(tagF)) && (!lvlF || (j.level || "Unknown") === lvlF) && j._score >= minS &&
+      (!q || `${j.company} ${j.title} ${j.location}`.toLowerCase().includes(q)));
+  list.sort((a, b) => {
+    const aSaved = getTriage(a) === "saved" ? 1 : 0, bSaved = getTriage(b) === "saved" ? 1 : 0;
+    if (aSaved !== bSaved) return bSaved - aSaved;
+    if (sortMode === "date") return String(b.date_posted || "").localeCompare(String(a.date_posted || ""));
+    if (sortMode === "company") return String(a.company || "").localeCompare(String(b.company || ""));
+    return b._score - a._score;
+  });
+  $("#nLocal").textContent = `(${list.length}/${localJobs.length})`;
+  $("#localList").innerHTML = list.length ? list.map((j, idx) => jobCard(j, "mdesc-" + idx)).join("")
+    : `<div class="empty">No local ${esc(localCityName())} offers match the current filters.</div>`;
+  wireCardActions();
+}
+
+function parttimeCard(j, descId) {
+  const desc = stripHtml(j.description);
+  const hasDesc = desc.length > 0;
+  const isLong = desc.length > 220 || desc.split("\n").length > 3;
+  const id = jobId(j);
+  const st = getTriage(j);
+  const cls = st === "saved" ? "is-saved" : st === "applied" ? "is-applied" : st === "hidden" ? "is-hidden" : "";
+  const freshTag = isFreshDays(j.date_posted, 2) ? `<span class="badge lvl-Junior">⚡ New</span>` : "";
+  const hoursTag = j.hours_hint ? `<span class="badge tag-hours">⏱️ ${esc(j.hours_hint)}</span>` : "";
+  const sectorTag = `<span class="badge tag-field">${esc(j.sector || "Other")}</span>`;
+  const commTag = j.commission_heavy ? `<span class="badge tag-freelance">⚠️ Commission</span>` : "";
+  const score = typeof j.match_score === "number" ? j.match_score : 6.0;
+  return `
+    <div class="job ${cls}">
+      <div class="job-top">
+        ${platformBadge(j.source)}
+        ${freshTag} ${hoursTag} ${sectorTag} ${commTag}
+        <h3>${esc(j.company ? `${j.company} — ${j.title}` : j.title)}</h3>
+        ${ratingBadge(score, false, false)}
+      </div>
+      <div class="meta">📍 ${esc(cleanLocation(j.location))} · Posted: ${esc(j.date_posted)} · Salary: ${esc(j.salary || "Not listed")}</div>
+      ${j.fit_summary ? `<div class="fit-box"><strong>Quick notes:</strong> ${esc(j.fit_summary)}</div>` : ""}
+      ${hasDesc ? `
+        <div class="desc ${isLong ? "clamped" : ""}" id="${descId}">${esc(desc)}</div>
+        ${isLong ? `<button type="button" class="read-more" data-target="${descId}">Read more</button>` : ""}
+      ` : `<div class="meta">No description preview available.</div>`}
+      <div class="job-footer">
+        <a href="${safeUrl(j.final_url || j.url)}" target="_blank" rel="noopener noreferrer">Open &amp; apply ↗</a>
+        <span class="spacer"></span>
+        <button type="button" class="triage-btn ${st === "saved" ? "active-save" : ""}" data-id="${esc(id)}" data-act="saved">${st === "saved" ? "★ Shortlisted" : "☆ Shortlist"}</button>
+        <button type="button" class="triage-btn ${st === "applied" ? "active-applied" : ""}" data-id="${esc(id)}" data-act="applied">${st === "applied" ? "✓ Applied" : "Mark applied"}</button>
+        <button type="button" class="triage-btn ${st === "hidden" ? "active-hide" : ""}" data-id="${esc(id)}" data-act="hidden">${st === "hidden" ? "↺ Restore" : "✕ Hide"}</button>
+      </div>
+    </div>`;
+}
+
+function renderParttime() {
+  const q = $("#pSearch").value.trim().toLowerCase();
+  const secF = $("#pSector").value, srcF = $("#pSource").value;
+  const freshDays = parseInt($("#pFresh").value || "0", 10);
+  const triageMode = $("#pTriage").value, sortMode = $("#pSort").value;
+  const hideComm = $("#pHideComm").checked;
+
+  const list = parttimeJobs.filter(j =>
+    matchesTriage(j, triageMode) &&
+    (!hideComm || !j.commission_heavy) &&
+    (!freshDays || isFreshDays(j.date_posted, freshDays)) &&
+    (!secF || (j.sector || "Other") === secF) &&
+    (!srcF || (j.source || "Direct") === srcF) &&
+    (!q || `${j.company} ${j.title} ${j.location} ${j.sector} ${j.hours_hint} ${(j.description || "").slice(0, 600)}`.toLowerCase().includes(q))
+  );
+  list.sort((a, b) => {
+    const aSaved = getTriage(a) === "saved" ? 1 : 0, bSaved = getTriage(b) === "saved" ? 1 : 0;
+    if (aSaved !== bSaved) return bSaved - aSaved;
+    if (sortMode === "date") return String(b.date_posted || "").localeCompare(String(a.date_posted || ""));
+    if (sortMode === "company") return String(a.company || "").localeCompare(String(b.company || ""));
+    return (b.match_score || 0) - (a.match_score || 0);
+  });
+  $("#nParttime").textContent = `(${list.length}/${parttimeJobs.length})`;
+  $("#parttimeList").innerHTML = list.length ? list.map((j, idx) => parttimeCard(j, "pdesc-" + idx)).join("")
+    : '<div class="empty">No part-time offers match the current filters.</div>';
+  wireCardActions();
+}
+
+function statusClass(s) { return s.startsWith("Skip") ? "Skip" : s.startsWith("Applied") ? "Applied" : s === "In process" ? "InProcess" : s.startsWith("Rejected") ? "Rejected" : s; }
+function fitCell(t) {
+  if (typeof t.fit_score !== "number") return '<span class="fit fit-na" title="Not rated">-</span>';
+  const cls = t.fit_score >= 8 ? "fit-hi" : t.fit_score >= 6.5 ? "fit-mid" : "fit-lo";
+  return `<details class="fit-details"><summary><span class="fit ${cls}">${t.fit_score} / 10</span></summary><div class="fit-note">${esc(t.fit_note || "")}</div></details>`;
+}
+
+function renderTracker() {
+  const cat = $("#fTrackerCat").value;
+  const st = $("#fStatus").value, q = $("#fCompany").value.trim().toLowerCase();
+  const field = $("#fField").value, from = $("#fFrom").value, to = $("#fTo").value;
+  const rows = tracker.filter(t =>
+    (!cat || getJobCategory(t) === cat) &&
+    (!st || t.status === st) &&
+    (!q || t.company_name.toLowerCase().includes(q) || (t.role_title || "").toLowerCase().includes(q)) &&
+    (!from || t[field] >= from) && (!to || t[field] <= to));
+  rows.sort((a, b) => String(a[sort.key] ?? "").localeCompare(String(b[sort.key] ?? ""), undefined, { numeric: true }) * sort.dir);
+  $("#nTracker").textContent = `(${rows.length}/${tracker.length})`;
+  $("#rows").innerHTML = rows.length ? rows.map(t => `<tr>
+    <td><b>${esc(t.company_name)}</b></td><td>${categoryBadge(getJobCategory(t))} ${esc(t.role_title)}</td>
+    <td>${esc(t.date_applied)}</td><td>${esc(t.last_update_date)}</td><td>${esc(t.source_portal)}</td>
+    <td><span class="badge ${statusClass(t.status)}">${esc(t.status)}</span></td><td>${esc(t.language)}</td>
+    <td>${fitCell(t)}</td></tr>`).join("")
+    : '<tr><td colspan="8" class="empty">No matches</td></tr>';
+}
+
+document.querySelectorAll(".tab").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+["mSearch", "mTag", "mLevel", "mMinScore", "mTriage", "mSort"].forEach(id => $("#" + id).addEventListener("input", renderLocal));
+$("#mClear").onclick = () => { $("#mSearch").value = ""; $("#mTag").value = ""; $("#mLevel").value = ""; $("#mMinScore").value = "0"; $("#mTriage").value = "active"; $("#mSort").value = "score"; renderLocal(); };
+["pSearch", "pSector", "pSource", "pFresh", "pTriage", "pSort", "pHideComm"].forEach(id => {
+  const el = $("#" + id);
+  el.addEventListener(el.type === "checkbox" ? "change" : "input", renderParttime);
+});
+$("#pClear").onclick = () => { $("#pSearch").value = ""; $("#pSector").value = ""; $("#pSource").value = ""; $("#pFresh").value = "0"; $("#pTriage").value = "active"; $("#pSort").value = "score"; $("#pHideComm").checked = true; renderParttime(); };
+["fJobSearch", "fJobCat", "fJobTag", "fJobLevel", "fMinScore", "fJobFresh", "fJobTriage", "fJobSort", "fJobCountry", "fHideFreelance", "fHideIneligible"].forEach(id => {
+  const el = $("#" + id);
+  el.addEventListener(el.type === "checkbox" ? "change" : "input", renderJobs);
+});
+$("#fJobClear").onclick = () => { $("#fJobSearch").value = ""; $("#fJobCat").value = ""; $("#fJobTag").value = ""; $("#fJobLevel").value = ""; $("#fMinScore").value = "0"; $("#fJobFresh").value = "0"; $("#fJobTriage").value = "active"; $("#fJobSort").value = "score"; $("#fJobCountry").value = ""; $("#fHideFreelance").checked = !(cfg.work_model && cfg.work_model.allow_freelance); $("#fHideIneligible").checked = true; renderJobs(); };
+["fTrackerCat", "fStatus", "fCompany", "fField", "fFrom", "fTo"].forEach(id => $("#" + id).addEventListener("input", renderTracker));
+$("#fClear").onclick = () => { ["fTrackerCat", "fStatus", "fCompany", "fFrom", "fTo"].forEach(id => $("#" + id).value = ""); renderTracker(); };
+document.querySelectorAll("th[data-sort]").forEach(th => th.onclick = () => {
+  sort = { key: th.dataset.sort, dir: sort.key === th.dataset.sort ? -sort.dir : 1 };
+  renderTracker();
+});
+$("#reload").onclick = () => location.reload();
+
+load();
+</script>
+</body>
+</html>

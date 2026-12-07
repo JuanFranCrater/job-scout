@@ -1,0 +1,85 @@
+{
+  "_comment": "Copy this file to profile.json (gitignored) or run `python setup_wizard.py` to generate it from your CV.",
+  "candidate": {
+    "name": "Your Name",
+    "cv_path": "cv/resume.pdf",
+    "cv_summary": "5+ years software engineer specializing in Python, TypeScript, and cloud backends. Experienced shipping production APIs, distributed systems, and leading agile teams.",
+    "languages": ["English"],
+    "former_employers": [
+      {
+        "company_name": "Example Former Employer",
+        "role_title": "Software Engineer (Former Employer)",
+        "date_applied": "2022-01-01",
+        "last_update_date": "2025-01-01",
+        "status": "Skip (Former Employer)",
+        "language": "EN"
+      }
+    ]
+  },
+  "location": {
+    "country": "United States",
+    "country_code": "US",
+    "city": "Austin",
+    "city_aliases": ["Austin", "Austin, TX"],
+    "blocked_nearby_towns": [],
+    "remote_regions": ["United States", "USA", "US", "North America", "Worldwide", "Anywhere", "Global"]
+  },
+  "work_model": {
+    "remote": true,
+    "hybrid": true,
+    "onsite": false,
+    "hybrid_onsite_city_only": true,
+    "allow_freelance": false
+  },
+  "targeting": {
+    "primary_category": "Backend",
+    "primary_category_keywords": ["backend", "python", "golang", "node", "api", "distributed"],
+    "target_roles": {
+      "tier1": [
+        "Senior Backend Engineer",
+        "Senior Python Developer",
+        "Staff Software Engineer",
+        "Backend Tech Lead"
+      ],
+      "tier2": [
+        "AI Engineer",
+        "LLM Engineer",
+        "AI Product Engineer"
+      ],
+      "tier3": [
+        "Full Stack Engineer",
+        "Platform Engineer",
+        "Solutions Architect",
+        "Engineering Manager"
+      ]
+    },
+    "linkedin_queries": {
+      "EN": [
+        "\"Senior Backend Engineer\" OR \"Backend Developer\" OR \"Python Engineer\" OR \"Python Developer\"",
+        "\"AI Engineer\" OR \"LLM Engineer\" OR \"AI Product Engineer\"",
+        "\"Full Stack Engineer\" OR \"Platform Engineer\" OR \"Solutions Architect\""
+      ]
+    },
+    "core_skills": ["python", "django", "fastapi", "postgresql", "docker", "kubernetes", "aws", "rest api"],
+    "bonus_skills": ["typescript", "react", "terraform", "redis", "kafka", "ci/cd", "llm", "ai"],
+    "reject_title_keywords": [
+      "intern", "internship", "marketing manager", "sales manager",
+      "sales representative", "counsel", "lawyer", "attorney",
+      "talent community", "partnerships", "rater"
+    ],
+    "exclude_senior_generic_product": false,
+    "min_salary": null,
+    "currency": "USD"
+  },
+  "gmail": {
+    "lookback_days": 60,
+    "extra_ignored_company_keys": []
+  },
+  "features": {
+    "gmail_sync": true,
+    "ai_review": true,
+    "local_city_tab": true,
+    "parttime_tab": false,
+    "spain_boards": false
+  }
+}
