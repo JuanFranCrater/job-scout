@@ -72,6 +72,7 @@
     "include_all_tech_fields": false,
     "allow_junior": false,
     "min_salary": null,
+    "min_match_score": 3.0,
     "currency": "USD"
   },
   "gmail": {

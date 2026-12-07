@@ -35,7 +35,7 @@ from config import (
 )
 from taxonomy import is_tech_profile
 from utils import age_days as _age_days
-from utils import any_word_in, load_json_safe, role_matches
+from utils import any_word_in, load_json_safe, role_matches, ticjob_company
 
 if TYPE_CHECKING:  # Playwright is only needed for the optional Spain browser boards
     from playwright.sync_api import Page
@@ -770,8 +770,7 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
                         continue
                     if not is_valid_location(loc_str, text, profile):
                         continue
-                    comp_el = card.select_one('a[href*="/esp/empresa/"]')
-                    company = comp_el.get_text(strip=True) if comp_el else "Ticjob Employer"
+                    company = ticjob_company(card) or "Ticjob Employer"
                     job = _job(title, company, loc_str, url, "Ticjob", "ES")
                     job["date_hint"] = date_hint
                     job["description"] = text[:2000]

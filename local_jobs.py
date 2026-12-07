@@ -30,6 +30,7 @@ from config import (
     ROOT,
     get_blocked_towns,
     get_city_terms,
+    get_min_match_score,
     get_target_cities,
     is_spain_profile,
     load_profile,
@@ -37,7 +38,7 @@ from config import (
 import search_jobs
 from search_jobs import is_relevant_title
 from utils import age_days as utils_age_days
-from utils import atomic_write_text, guess_language, load_json_safe
+from utils import atomic_write_text, dedup_company_title, guess_language, load_json_safe, ticjob_company
 
 COMPANIES_FILE = ROOT / "local_companies.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept-Language": "en-US,en;q=0.9,es;q=0.8"}
@@ -306,8 +307,7 @@ def search_ticjob_local(profile: Dict, log=print) -> List[Dict]:
             title = a.get_text(strip=True)
             if not _is_local_relevant_title(title, profile):
                 continue
-            comp_el = c.select_one('a[href*="/esp/empresa/"]')
-            company = comp_el.get_text(strip=True) if comp_el else ""
+            company = ticjob_company(c)
             m_date = re.search(r"\b(\d{2})/(\d{2})/(\d{4})\b", text)
             date_hint = f"{m_date.group(3)}-{m_date.group(2)}-{m_date.group(1)}" if m_date else ""
             if date_hint and (_age_days(date_hint) or 0) > MAX_AGE_DAYS_ATS:
@@ -452,6 +452,7 @@ def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=
 
     profile = load_profile()
     allow_freelance = bool((profile.get("work_model") or {}).get("allow_freelance", False))
+    min_score = get_min_match_score(profile)
     verified: List[Dict] = []
     seen_pairs = set()
     stats = {"dup": 0, "tracker": 0, "gmail": 0, "ok": 0}
@@ -496,6 +497,9 @@ def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=
         if job.get("language_blocked"):
             stats["lang"] = stats.get("lang", 0) + 1
             continue
+        if score < min_score:
+            stats["low"] = stats.get("low", 0) + 1
+            continue
         job["match_score"] = score
         job["score_display"] = f"{score:.1f}*" if (((not allow_freelance) and job["is_freelance"]) or job.get("needs_check")) else f"{score:.1f}"
         job["fit_summary"] = summary
@@ -503,6 +507,7 @@ def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=
         stats["ok"] += 1
 
     verified.sort(key=lambda j: (allow_freelance or not j.get("is_freelance", False), j.get("match_score", 0), j.get("date_posted", "")), reverse=True)
+    verified = dedup_company_title(verified)
     if (profile.get("features") or {}).get("ai_review", True):
         try:
             from ai_review import review_jobs_with_ai

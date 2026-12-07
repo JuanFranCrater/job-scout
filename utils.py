@@ -115,6 +115,45 @@ def role_matches(role: str, text: str) -> bool:
     return len(words) >= 2 and all(word_in(w, text) for w in words)
 
 
+def dedup_company_title(jobs: list) -> list:
+    """Drops repeated postings with the same company and title (different URLs); keeps the first of each.
+    Postings without a company are never merged. Sort `jobs` best-first before calling."""
+    seen = set()
+    out = []
+    for j in jobs:
+        company = re.sub(r"\W+", "", (j.get("company") or "").lower())
+        title = re.sub(r"\W+", "", (j.get("title") or "").lower())
+        if company and title:
+            key = (company, title)
+            if key in seen:
+                continue
+            seen.add(key)
+        out.append(j)
+    return out
+
+
+JUNK_LOCATION_RE = re.compile(r"^\s*(ver\s+(oferta|empleo)|view\s+(job|offer)|apply|solicitar|inscribirme)\b", re.IGNORECASE)
+
+
+def is_junk_location(location: str) -> bool:
+    """Call-to-action text scraped from alert emails in place of a real location."""
+    return bool(JUNK_LOCATION_RE.match(location or ""))
+
+
+def ticjob_company(card) -> str:
+    """Employer name from a Ticjob result card (the first /empresa/ link only wraps the logo)."""
+    name = card.select_one(".job-card-label-header h3")
+    if name and name.get_text(strip=True):
+        return name.get_text(strip=True)
+    for a in card.select('a[href*="/esp/empresa/"]'):
+        if a.get_text(strip=True):
+            return a.get_text(strip=True)
+        img = a.select_one("img[alt]")
+        if img and img.get("alt", "").strip():
+            return img["alt"].strip()
+    return ""
+
+
 def age_days(iso: Optional[str]) -> Optional[int]:
     """Days since an ISO date/datetime string (None when unparseable). 0 means today."""
     if not iso:

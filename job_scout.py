@@ -39,7 +39,7 @@ from config import (
     load_profile,
     normalize_company_key,
 )
-from utils import atomic_write_json, atomic_write_text, load_json_safe, normalize_url
+from utils import atomic_write_json, atomic_write_text, is_junk_location, load_json_safe, normalize_url
 
 # =====================================================================
 # CONFIGURATION & CONSTANTS
@@ -309,6 +309,8 @@ def extract_jobs_from_gmail_alerts(service, max_age_days: int = 7) -> List[Dict]
                             parts[1],
                             flags=re.IGNORECASE,
                         ).strip()
+                        if is_junk_location(loc_raw):
+                            loc_raw = ""
                         if loc_raw:
                             loc_str = f"{loc_raw} (100% remote)" if "(remote)" in loc_raw.lower() else loc_raw
                     else:

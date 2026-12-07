@@ -13,6 +13,7 @@ from config import (
     ROOT,
     get_blocked_towns,
     get_city_terms,
+    get_min_match_score,
     load_profile,
     normalize_company_key,
 )
@@ -23,7 +24,16 @@ from job_scout import (
     verify_job_posting_with_playwright,
 )
 from taxonomy import annotate, is_tech_profile
-from utils import any_word_in, atomic_write_json, guess_language, load_json_safe, normalize_url, role_matches, word_in
+from utils import (
+    any_word_in,
+    atomic_write_json,
+    dedup_company_title,
+    guess_language,
+    load_json_safe,
+    normalize_url,
+    role_matches,
+    word_in,
+)
 
 FUZZY_THRESHOLD = 0.90
 SEEN_URLS_FILE = ROOT / "seen_urls.json"
@@ -414,6 +424,7 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
     profile = load_profile()
     allow_freelance = bool((profile.get("work_model") or {}).get("allow_freelance", False))
     verified = []
+    min_score = get_min_match_score(profile)
     seen_cache = _load_seen_urls()
     today_iso = datetime.date.today().isoformat()
 
@@ -549,6 +560,10 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 print(f"    -> rejected: title requires a language you do not speak ({summary[:80]})")
                 stats["lang"] = stats.get("lang", 0) + 1
                 continue
+            if score < min_score:
+                print(f"    -> rejected: score {score:.1f} below min_match_score {min_score}")
+                stats["low"] = stats.get("low", 0) + 1
+                continue
             job["match_score"] = score
             job["score_display"] = f"{score:.1f}*" if (((not allow_freelance) and freelance) or job.get("needs_check")) else f"{score:.1f}"
             job["fit_summary"] = summary
@@ -569,6 +584,12 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
 
     _save_seen_urls(seen_cache)
     verified.sort(key=lambda j: (allow_freelance or not j.get("is_freelance", False), j.get("match_score", 0)), reverse=True)
+    before = len(verified)
+    verified = dedup_company_title(verified)
+    if before != len(verified):
+        print(f"[Verify] Removed {before - len(verified)} duplicate postings (same company and title)")
+        stats["dup"] += before - len(verified)
+        stats["ok"] -= before - len(verified)
 
     if (profile.get("features") or {}).get("ai_review", True):
         try:

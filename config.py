@@ -441,6 +441,15 @@ def get_dashboard_config(profile: Optional[Dict] = None) -> Dict:
     }
 
 
+def get_min_match_score(profile: Optional[Dict] = None) -> float:
+    """Minimum fit score for a posting to be shown (targeting.min_match_score, default 3.0; 0 disables)."""
+    p = profile or load_profile()
+    try:
+        return float((p.get("targeting") or {}).get("min_match_score", 3.0))
+    except (TypeError, ValueError):
+        return 3.0
+
+
 def is_spain_profile(profile: Optional[Dict] = None) -> bool:
     p = profile or load_profile()
     feat = p.get("features") or {}

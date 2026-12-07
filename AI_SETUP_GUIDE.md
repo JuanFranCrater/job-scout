@@ -72,6 +72,7 @@ When a user asks you to *"set up Job Scout for me"*, follow these 7 phases caref
    - `targeting.primary_category`: Match the user's actual field (e.g. `Backend`, `Android`, `Product`, `Tourism`, `Marketing`, `Design`, `Finance`, etc.).
    - `targeting.allow_junior`: Keep `false` for experienced candidates; junior/trainee/intern/Werkstudent titles are then rejected during discovery.
    - `features.ai_gmail`: Opt-in (default `false`). When `true`, recent Gmail application emails are sent to Gemini for status classification; otherwise Gmail parsing is rule-based and no email text leaves your machine.
+   - `targeting.min_match_score`: Postings scoring below this (default `3.0`, `0` disables) are dropped before they reach the dashboard.
    - `targeting.include_all_tech_fields`: Keep `false` for non-tech or focused searches so unrelated IT roles do not flood the results; set `true` only for software engineers explicitly wanting career-pivot discovery across all 11 tech taxonomy fields. Non-tech profiles also skip IT-only boards (Landing.jobs, GermanTechJobs, SwissDevJobs) and get business tags (Finance, Legal, Operations, ...) instead of tech tags.
    - `location.extra_cities`: If the user is open to multiple cities (e.g., Málaga + Madrid), list additional cities here so both LinkedIn and `local_jobs.py` scan every city.
    - `targeting.primary_category_keywords`: 4–8 lowercase title keywords that identify their core role.
