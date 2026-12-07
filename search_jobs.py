@@ -73,7 +73,8 @@ def _wants_eu_feeds(profile: Dict) -> bool:
 
 
 def is_relevant_title(title: str) -> bool:
-    """Checks if a posting title matches the user's targeting rules or tech taxonomy."""
+    """Checks if a posting title matches the user's targeting rules.
+    Only falls back to all IT taxonomy tags when `targeting.include_all_tech_fields` is true."""
     profile = load_profile()
     targ = profile.get("targeting") or {}
     t = (title or "").lower()
@@ -82,21 +83,36 @@ def is_relevant_title(title: str) -> bool:
     if any(k in t for k in reject_kws):
         return False
 
-    # Direct hit against user's configured target roles or primary category keywords
+    # 1. Direct hit against user's primary category keywords or extra title keywords
     primary_kws = [k.lower() for k in (targ.get("primary_category_keywords") or []) if k]
-    if any(k in t for k in primary_kws):
+    extra_kws = [k.lower() for k in (targ.get("extra_title_keywords") or []) if k]
+    if any(k in t for k in primary_kws + extra_kws):
         return True
 
+    # 2. Direct or multi-word hit against user's configured target roles (tier1 / tier2 / tier3)
     roles = targ.get("target_roles") or {}
     for tier_list in (roles.get("tier1") or [], roles.get("tier2") or [], roles.get("tier3") or []):
         for role in tier_list:
             rl = str(role).strip().lower()
-            if rl and rl in t:
+            if not rl:
+                continue
+            if rl in t:
                 return True
+            words = [w for w in re.findall(r"[a-z0-9áéíóúñ\+\#]+", rl) if len(w) > 2]
+            if len(words) >= 2 and all(w in t for w in words):
+                return True
+
+    # 3. Optional career-pivot tech taxonomy fallback (opt-in via include_all_tech_fields or allowed_taxonomy_tags)
+    include_all_tech = bool(targ.get("include_all_tech_fields", False))
+    allowed_tags = set(targ.get("allowed_taxonomy_tags") or [])
+    if not include_all_tech and not allowed_tags:
+        return False
 
     from taxonomy import classify_tags
     tags = classify_tags(title)
     if not tags:
+        return False
+    if allowed_tags and not any(tag in allowed_tags for tag in tags):
         return False
 
     if targ.get("exclude_senior_generic_product", False):
@@ -163,7 +179,16 @@ def _search_linkedin(session: requests.Session, query: str, lang: str, profile: 
                 l = card.select_one(".job-search-card__location")
                 tm = card.select_one("time")
                 loc_raw = l.get_text(" ", strip=True) if l else ""
-                loc = loc_raw + (" remote" if extra == "&f_WT=2" and region_re.search(loc_raw) else "")
+                # Only treat a LinkedIn f_WT=2 card as already-confirmed remote when the card itself
+                # says remote OR is country/region-wide (no city comma). LinkedIn mixes on-site city
+                # jobs into f_WT=2 when matches are sparse, so specific-city cards are deferred to
+                # verify_jobs.py to verify remote wording in the actual job description.
+                is_region_wide = bool(loc_raw and "," not in loc_raw and region_re.search(loc_raw))
+                card_says_remote = bool(re.search(r"\b(remote|remoto|teletrabajo)\b", loc_raw, re.I))
+                if extra == "&f_WT=2" and (card_says_remote or is_region_wide):
+                    loc = loc_raw if card_says_remote else f"{loc_raw} remote"
+                else:
+                    loc = loc_raw
                 job = _job(
                     t.get_text(" ", strip=True) if t else "",
                     c.get_text(" ", strip=True) if c else "",
@@ -172,6 +197,8 @@ def _search_linkedin(session: requests.Session, query: str, lang: str, profile: 
                     "LinkedIn",
                     lang,
                 )
+                if extra == "&f_WT=2" and not (card_says_remote or is_region_wide) and region_re.search(loc_raw):
+                    job["linkedin_wt_remote"] = True
                 if tm and tm.get("datetime"):
                     job["date_hint"] = (tm.get("datetime") or "")[:10]
                 jobs.append(job)
@@ -340,8 +367,17 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
     out: List[Dict] = []
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
-    # 1. Remotive JSON API
-    for cat in ("software-dev", "product", "data", "devops-sysadmin", "qa"):
+    # 1. Remotive JSON API (adapts categories to tech vs non-tech profiles)
+    targ = profile.get("targeting") or {}
+    remotive_cats = targ.get("remotive_categories")
+    if not remotive_cats:
+        prim = (targ.get("primary_category") or "").lower()
+        tech_prim = prim in ("android", "ios", "cross-platform", "ai", "backend", "frontend", "full-stack", "qa", "devops", "data", "gamedev", "mobile", "software")
+        if tech_prim or targ.get("include_all_tech_fields", False):
+            remotive_cats = ("software-dev", "product", "data", "devops-sysadmin", "qa")
+        else:
+            remotive_cats = ("marketing", "customer-support", "product", "business", "sales", "all-others")
+    for cat in remotive_cats:
         try:
             r = requests.get(f"https://remotive.com/api/remote-jobs?category={cat}&limit=100", headers=headers, timeout=12)
             if r.status_code == 200:
@@ -739,7 +775,7 @@ def search_jobs() -> List[Dict]:
                         continue
                     if not is_relevant_title(job["title"]):
                         continue
-                    if not is_valid_location(job["location"], "", profile):
+                    if not job.get("linkedin_wt_remote") and not is_valid_location(job["location"], "", profile):
                         continue
                     seen_pairs.add(pair)
                     found[job["url"]] = job

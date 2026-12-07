@@ -69,7 +69,9 @@ When a user asks you to *"set up Job Scout for me"*, follow these 7 phases caref
 1. Inspect `profile.example.json` so you follow the exact JSON schema.
 2. From the user's CV + answers, craft a **high-signal** `profile.json`:
    - `candidate.cv_summary`: Write a dense, accurate 5–8 sentence summary covering years of experience, core technical stack, secondary stack, notable projects/leadership, and certifications. (`ai_review.py` uses this directly to score every job!)
-   - `targeting.primary_category`: Match one of `taxonomy.py`'s tags (`Android`, `iOS`, `Cross-platform`, `AI`, `Backend`, `Full-stack`, `QA`, `DevOps`, `Product`, `Solutions`, `GameDev`) or a clean custom category.
+   - `targeting.primary_category`: Match the user's actual field (e.g. `Backend`, `Android`, `Product`, `Tourism`, `Marketing`, `Design`, `Finance`, etc.).
+   - `targeting.include_all_tech_fields`: Keep `false` for non-tech or focused searches so unrelated IT roles do not flood the results; set `true` only for software engineers explicitly wanting career-pivot discovery across all 11 tech taxonomy fields.
+   - `location.extra_cities`: If the user is open to multiple cities (e.g., Málaga + Madrid), list additional cities here so both LinkedIn and `local_jobs.py` scan every city.
    - `targeting.primary_category_keywords`: 4–8 lowercase title keywords that identify their core role.
    - `targeting.target_roles`:
      - `tier1`: 4–8 strongest core job titles.

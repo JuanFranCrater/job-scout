@@ -93,13 +93,28 @@ def extract_cv_text(cv_path: str, max_chars: int = 6000) -> str:
         return ""
 
 
+def get_target_cities(profile: Optional[Dict] = None) -> List[str]:
+    """Returns primary city + any extra_cities configured in profile.json."""
+    p = profile or load_profile()
+    loc = p.get("location") or {}
+    cities: List[str] = []
+    city = (loc.get("city") or "").strip()
+    if city:
+        cities.append(city)
+    for extra in loc.get("extra_cities") or []:
+        c = str(extra).strip()
+        if c and c.lower() not in {x.lower() for x in cities}:
+            cities.append(c)
+    return cities
+
+
 def get_city_terms(profile: Optional[Dict] = None) -> List[str]:
     p = profile or load_profile()
     loc = p.get("location") or {}
     terms: List[str] = []
-    city = (loc.get("city") or "").strip()
-    if city:
-        terms.append(city.lower())
+    for city in get_target_cities(p):
+        if city.lower() not in terms:
+            terms.append(city.lower())
     for alias in loc.get("city_aliases") or []:
         a = str(alias).strip().lower()
         if a and a not in terms:
@@ -114,24 +129,24 @@ def get_blocked_towns(profile: Optional[Dict] = None) -> List[str]:
 
 
 def build_remote_region_regex(profile: Optional[Dict] = None) -> re.Pattern:
-    """Builds a case-insensitive regex matching the user's allowed remote regions & country."""
+    """Builds a case-insensitive regex matching ONLY geographic remote regions, country, or worldwide.
+    Never matches the generic word 'remote' alone (which would let US-only remote roles pass for EU users)."""
     p = profile or load_profile()
     loc = p.get("location") or {}
     raw_terms: List[str] = []
     for item in (loc.get("remote_regions") or []):
         if str(item).strip():
             raw_terms.append(str(item).strip())
-    for key in ("country", "city"):
-        val = (loc.get(key) or "").strip()
-        if val:
-            raw_terms.append(val)
+    if (loc.get("country") or "").strip():
+        raw_terms.append(loc["country"].strip())
+    raw_terms.extend(get_target_cities(p))
     raw_terms.extend([str(a).strip() for a in (loc.get("city_aliases") or []) if str(a).strip()])
 
-    # Expand common abbreviations and generic global remote indicators
-    extras = ["worldwide", "anywhere", "global", "remote"]
+    # Generic truly-global indicators (never bare "remote")
+    extras = ["worldwide", "anywhere", "global"]
     joined_low = " ".join(raw_terms).lower()
     if any(k in joined_low for k in ("spain", "españa", "espana")):
-        extras.extend(["españa", "spain", "remoto", "teletrabajo", "cet", "cest", "utc+1"])
+        extras.extend(["españa", "spain", "cet", "cest", "utc+1"])
     if any(k in joined_low for k in ("europe", "european union", "eu", "emea")):
         extras.extend(["europe", "europa", "european union", "unión europea", "emea", "european time", "cet", "cest"])
     if any(k in joined_low for k in ("united states", "usa", "north america")):
@@ -143,7 +158,7 @@ def build_remote_region_regex(profile: Optional[Dict] = None) -> re.Pattern:
     seen = set()
     for t in raw_terms + extras:
         tl = t.lower().strip()
-        if not tl or tl in seen:
+        if not tl or tl in seen or tl in ("remote", "remoto", "teletrabajo"):
             continue
         seen.add(tl)
         if len(tl) <= 3:
@@ -155,6 +170,12 @@ def build_remote_region_regex(profile: Optional[Dict] = None) -> re.Pattern:
     return re.compile("|".join(patterns), re.IGNORECASE)
 
 
+_BARE_REMOTE_RE = re.compile(
+    r"^\s*(?:100\s*%\s*)?(?:fully?\s+)?(?:remote|remoto|teletrabajo|anywhere|worldwide|global)\s*$",
+    re.IGNORECASE,
+)
+
+
 def is_valid_location(location_text: str, description_text: str = "", profile: Optional[Dict] = None) -> bool:
     """Enforces the user's work-model & location rules from profile.json."""
     p = profile or load_profile()
@@ -164,16 +185,22 @@ def is_valid_location(location_text: str, description_text: str = "", profile: O
     allow_onsite = wm.get("onsite", False)
     city_only = wm.get("hybrid_onsite_city_only", True)
 
-    combined = f"{location_text or ''} {description_text or ''}".lower()
+    loc_raw = (location_text or "").strip()
+    loc_low = loc_raw.lower()
+    combined = f"{loc_low} {(description_text or '').lower()}"
     is_remote = any(
         w in combined
         for w in ("100% remote", "100% remoto", "100% teletrabajo", "fully remote", "full remote", "remote", "teletrabajo", "remoto")
     )
 
     if is_remote and allow_remote:
-        # Check region eligibility if location_text mentions a specific country/region
         region_re = build_remote_region_regex(p)
-        if not location_text or region_re.search(combined):
+        # If location_text names a specific place (e.g. "San Francisco 100% remote"), validate location_text
+        # itself so company-boilerplate words like "global" in the description don't bypass the region rule.
+        if not loc_raw or _BARE_REMOTE_RE.match(loc_raw):
+            if not description_text or region_re.search(description_text):
+                return True
+        elif region_re.search(loc_raw):
             return True
 
     if not (allow_hybrid or allow_onsite):
@@ -181,16 +208,16 @@ def is_valid_location(location_text: str, description_text: str = "", profile: O
 
     # Local (Hybrid or On-site) checks
     blocked = get_blocked_towns(p)
-    if blocked and any(town in combined for town in blocked):
+    if blocked and any(town in loc_low for town in blocked):
         return False
 
     city_terms = get_city_terms(p)
     if city_only and city_terms:
-        return any(term in combined for term in city_terms)
+        return any(term in loc_low for term in city_terms)
 
     country = ((p.get("location") or {}).get("country") or "").strip().lower()
     if country:
-        return country in combined or any(term in combined for term in city_terms)
+        return country in loc_low or any(term in loc_low for term in city_terms)
     return True
 
 
@@ -203,7 +230,6 @@ def get_linkedin_locations(profile: Optional[Dict] = None) -> List[Tuple[str, st
     loc = p.get("location") or {}
     wm = p.get("work_model") or {}
     country = (loc.get("country") or "").strip()
-    city = (loc.get("city") or "").strip()
     remote_regions = [str(r).strip() for r in (loc.get("remote_regions") or []) if str(r).strip()]
 
     pairs: List[Tuple[str, str]] = []
@@ -230,13 +256,13 @@ def get_linkedin_locations(profile: Optional[Dict] = None) -> List[Tuple[str, st
     allow_hybrid = wm.get("hybrid", False)
     allow_onsite = wm.get("onsite", False)
     if allow_hybrid or allow_onsite:
-        local_target = f"{city}, {country}".strip(", ") if city else country
-        if allow_hybrid and allow_onsite:
-            _add(local_target, "")
-        elif allow_hybrid:
-            _add(local_target, "&f_WT=3")
-        elif allow_onsite:
-            _add(local_target, "&f_WT=1")
+        wt_param = "" if (allow_hybrid and allow_onsite) else ("&f_WT=3" if allow_hybrid else "&f_WT=1")
+        cities = get_target_cities(p)
+        if cities:
+            for city in cities:
+                _add(f"{city}, {country}".strip(", "), wt_param)
+        elif country:
+            _add(country, wt_param)
 
     return pairs or [("Worldwide", "&f_WT=2")]
 
@@ -362,6 +388,7 @@ def get_dashboard_config(profile: Optional[Dict] = None) -> Dict:
     feat = p.get("features") or {}
     return {
         "city": loc.get("city") or "",
+        "extra_cities": loc.get("extra_cities") or [],
         "country": loc.get("country") or "",
         "remote_regions": loc.get("remote_regions") or [],
         "primary_category": targ.get("primary_category") or "Primary",

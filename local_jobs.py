@@ -31,9 +31,11 @@ from config import (
     ROOT,
     get_blocked_towns,
     get_city_terms,
+    get_target_cities,
     is_spain_profile,
     load_profile,
 )
+from search_jobs import is_relevant_title
 
 COMPANIES_FILE = ROOT / "local_companies.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept-Language": "en-US,en;q=0.9,es;q=0.8"}
@@ -67,7 +69,25 @@ TITLE_REJECT_RE = re.compile(
 )
 
 
-def _in_local_city(location: str, profile: Dict) -> bool:
+_FOREIGN_COUNTRIES = (
+    "greece", "grecia", "portugal", "germany", "alemania", "france", "francia",
+    "italy", "italia", "ireland", "irlanda", "poland", "polonia", "netherlands",
+    "holanda", "switzerland", "suiza", "austria", "belgium", "sweden", "norway",
+    "denmark", "finland", "bulgaria", "romania", "malta", "cyprus", "united kingdom",
+    "united states", "canada", "mexico", "dubai", "uae",
+)
+_MAJOR_OTHER_CITIES = (
+    "barcelona", "madrid", "valencia", "sevilla", "seville", "bilbao", "zaragoza",
+    "granada", "córdoba", "cordoba", "vitoria", "san sebastián", "san sebastian",
+    "alicante", "murcia", "cartagena", "valladolid", "vigo", "coruña", "oviedo",
+    "gijón", "santander", "pamplona", "palma", "mallorca", "ibiza", "tenerife",
+    "las palmas", "lanzarote", "fuerteventura", "cádiz", "cadiz", "huelva", "almería",
+    "almeria", "jaén", "jaen", "salamanca", "toledo", "tarragona", "girona", "lleida",
+    "málaga", "malaga", "marbella", "fuengirola", "estepona", "benalmádena", "torremolinos",
+)
+
+
+def _in_local_city(location: str, profile: Dict, title: str = "") -> bool:
     loc = (location or "").lower()
     city_terms = get_city_terms(profile)
     if not city_terms:
@@ -75,11 +95,41 @@ def _in_local_city(location: str, profile: Dict) -> bool:
     if not any(t in loc for t in city_terms):
         return False
     blocked = get_blocked_towns(profile)
-    return not any(b in loc for b in blocked)
+    if any(b in loc for b in blocked):
+        return False
+
+    # Reject postings whose title explicitly relocates to another country or a non-target city
+    # (e.g. LinkedIn geo-tagging a "Greece" or "Vitoria" role under the recruiter's city).
+    if title:
+        tl = title.lower()
+        my_country = ((profile.get("location") or {}).get("country") or "").strip().lower()
+        for fc in _FOREIGN_COUNTRIES:
+            if fc == my_country or any(fc in t for t in city_terms):
+                continue
+            if re.search(rf"(?:^|[\s\|\(\-/,]){re.escape(fc)}(?:$|[\s\|\)\-/,!])", tl):
+                return False
+        for oc in _MAJOR_OTHER_CITIES:
+            if any(oc in t or t in oc for t in city_terms):
+                continue
+            if re.search(rf"(?:^|[\s\|\(\-/,]){re.escape(oc)}(?:$|[\s\|\)\-/,!])", tl):
+                return False
+    return True
 
 
-def _is_it_title(title: str) -> bool:
-    return bool(IT_TITLE_RE.search(title or "")) and not TITLE_REJECT_RE.search(title or "")
+def _is_local_relevant_title(title: str, profile: Dict) -> bool:
+    """Uses broad IT net if targeting.include_all_tech_fields is true; otherwise matches profile's own target roles."""
+    if (profile.get("targeting") or {}).get("include_all_tech_fields", False):
+        return bool(IT_TITLE_RE.search(title or "")) and not TITLE_REJECT_RE.search(title or "")
+    return is_relevant_title(title)
+
+
+def _get_local_linkedin_queries(profile: Dict) -> List[str]:
+    targ = profile.get("targeting") or {}
+    if targ.get("include_all_tech_fields", False):
+        return LINKEDIN_QUERIES
+    li_map = targ.get("linkedin_queries") or {}
+    flat = [q for qs in li_map.values() for q in (qs or []) if str(q).strip()]
+    return flat or LINKEDIN_QUERIES
 
 
 def _age_days(iso: str) -> Optional[int]:
@@ -116,89 +166,91 @@ def _job(title, company, location, url, source, lang="EN", date_hint="", descrip
 
 def search_linkedin_local(profile: Dict, log=print) -> List[Dict]:
     loc_cfg = profile.get("location") or {}
-    city = (loc_cfg.get("city") or "").strip()
     country = (loc_cfg.get("country") or "").strip()
-    li_loc = ", ".join(filter(None, [city, country]))
-    if not li_loc:
+    cities = get_target_cities(profile)
+    if not cities:
         return []
 
+    queries = _get_local_linkedin_queries(profile)
     out: Dict[str, Dict] = {}
     strikes = 0
     total_429s = 0
     with requests.Session() as session:
-        for qi, query in enumerate(LINKEDIN_QUERIES, 1):
-            added = 0
-            retried_empty = False
-            for page in range(MAX_PAGES_PER_QUERY):
-                params = dict(keywords=query, location=li_loc, f_TPR=MAX_AGE_LINKEDIN, start=page * 10)
-                r = None
-                for _ in range(2):
-                    try:
-                        r = session.get(
-                            "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search",
-                            headers=HEADERS,
-                            params=params,
-                            timeout=(10, 20),
-                        )
-                    except requests.RequestException as e:
-                        log(f"[Local][LinkedIn] q{qi} p{page}: {e}")
-                        r = None
+        for city in cities:
+            li_loc = ", ".join(filter(None, [city, country]))
+            for qi, query in enumerate(queries, 1):
+                added = 0
+                retried_empty = False
+                for page in range(MAX_PAGES_PER_QUERY):
+                    params = dict(keywords=query, location=li_loc, f_TPR=MAX_AGE_LINKEDIN, start=page * 10)
+                    r = None
+                    for _ in range(2):
+                        try:
+                            r = session.get(
+                                "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search",
+                                headers=HEADERS,
+                                params=params,
+                                timeout=(10, 20),
+                            )
+                        except requests.RequestException as e:
+                            log(f"[Local][LinkedIn] {city} q{qi} p{page}: {e}")
+                            r = None
+                            break
+                        if r.status_code != 429:
+                            strikes = 0
+                            break
+                        strikes += 1
+                        total_429s += 1
+                        log(f"[Local][LinkedIn] rate limited (429) on {city} q{qi} p{page}; backing off 25s (strike {strikes}/4)")
+                        if strikes >= 4 or total_429s >= 8:
+                            log("[Local][LinkedIn] persistent rate limiting, stopping LinkedIn (partial results kept)")
+                            return list(out.values())
+                        time.sleep(25)
+                    if r is None or r.status_code != 200:
                         break
-                    if r.status_code != 429:
-                        strikes = 0
+                    cards = BeautifulSoup(r.text, "html.parser").select("li")
+                    if not cards and page == 0 and not retried_empty:
+                        retried_empty = True
+                        time.sleep(20)
+                        try:
+                            r = session.get(
+                                "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search",
+                                headers=HEADERS,
+                                params=params,
+                                timeout=(10, 20),
+                            )
+                            cards = BeautifulSoup(r.text, "html.parser").select("li") if r.status_code == 200 else []
+                        except requests.RequestException:
+                            cards = []
+                    if not cards:
                         break
-                    strikes += 1
-                    total_429s += 1
-                    log(f"[Local][LinkedIn] rate limited (429) on q{qi} p{page}; backing off 25s (strike {strikes}/4)")
-                    if strikes >= 4 or total_429s >= 8:
-                        log("[Local][LinkedIn] persistent rate limiting, stopping LinkedIn (partial results kept)")
-                        return list(out.values())
-                    time.sleep(25)
-                if r is None or r.status_code != 200:
-                    break
-                cards = BeautifulSoup(r.text, "html.parser").select("li")
-                if not cards and page == 0 and not retried_empty:
-                    retried_empty = True
-                    time.sleep(20)
-                    try:
-                        r = session.get(
-                            "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search",
-                            headers=HEADERS,
-                            params=params,
-                            timeout=(10, 20),
+                    for c in cards:
+                        a = c.select_one("a.base-card__full-link")
+                        t = c.select_one(".base-search-card__title")
+                        if not a or not t:
+                            continue
+                        url = a.get("href", "").split("?")[0]
+                        title = t.get_text(strip=True)
+                        comp = c.select_one(".base-search-card__subtitle")
+                        loc = c.select_one(".job-search-card__location")
+                        tm = c.select_one("time")
+                        location = loc.get_text(strip=True) if loc else ""
+                        if url in out or not _in_local_city(location, profile, title) or not _is_local_relevant_title(title, profile):
+                            continue
+                        out[url] = _job(
+                            title,
+                            comp.get_text(strip=True) if comp else "",
+                            location,
+                            url,
+                            "LinkedIn",
+                            date_hint=(tm.get("datetime") if tm else "") or "",
                         )
-                        cards = BeautifulSoup(r.text, "html.parser").select("li") if r.status_code == 200 else []
-                    except requests.RequestException:
-                        cards = []
-                if not cards:
-                    break
-                for c in cards:
-                    a = c.select_one("a.base-card__full-link")
-                    t = c.select_one(".base-search-card__title")
-                    if not a or not t:
-                        continue
-                    url = a.get("href", "").split("?")[0]
-                    title = t.get_text(strip=True)
-                    comp = c.select_one(".base-search-card__subtitle")
-                    loc = c.select_one(".job-search-card__location")
-                    tm = c.select_one("time")
-                    location = loc.get_text(strip=True) if loc else ""
-                    if url in out or not _in_local_city(location, profile) or not _is_it_title(title):
-                        continue
-                    out[url] = _job(
-                        title,
-                        comp.get_text(strip=True) if comp else "",
-                        location,
-                        url,
-                        "LinkedIn",
-                        date_hint=(tm.get("datetime") if tm else "") or "",
-                    )
-                    added += 1
-                if len(cards) < 10:
-                    break
+                        added += 1
+                    if len(cards) < 10:
+                        break
+                    time.sleep(random.uniform(2.5, 4.5))
+                log(f"[Local][LinkedIn] {city} {qi}/{len(queries)}: +{added} (total {len(out)})")
                 time.sleep(random.uniform(2.5, 4.5))
-            log(f"[Local][LinkedIn] {qi}/{len(LINKEDIN_QUERIES)}: +{added} (total {len(out)})")
-            time.sleep(random.uniform(2.5, 4.5))
     return list(out.values())
 
 
@@ -247,7 +299,7 @@ def search_ticjob_local(profile: Dict, log=print) -> List[Dict]:
             if not _in_local_city(text, profile):
                 continue
             title = a.get_text(strip=True)
-            if not _is_it_title(title):
+            if not _is_local_relevant_title(title, profile):
                 continue
             comp_el = c.select_one('a[href*="/esp/empresa/"]')
             company = comp_el.get_text(strip=True) if comp_el else ""
@@ -278,7 +330,7 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
                 return found
             for j in r.json().get("jobs", []):
                 loc = (j.get("location") or {}).get("name", "")
-                if _in_local_city(loc, profile) and _is_it_title(j["title"]) and (_age_days(j.get("updated_at", "")) or 0) <= MAX_AGE_DAYS_ATS:
+                if _in_local_city(loc, profile, j["title"]) and _is_local_relevant_title(j["title"], profile) and (_age_days(j.get("updated_at", "")) or 0) <= MAX_AGE_DAYS_ATS:
                     found.append(_job(j["title"], slug.title(), loc, j["absolute_url"], "Greenhouse", "EN",
                                       j.get("updated_at", ""), _clean_html(j.get("content", ""))))
         elif ats == "lever":
@@ -289,7 +341,7 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
                 cats = j.get("categories", {}) or {}
                 loc = " ".join([cats.get("location") or ""] + (cats.get("allLocations") or []))
                 posted = datetime.datetime.fromtimestamp(j["createdAt"] / 1000, datetime.timezone.utc).isoformat()
-                if _in_local_city(loc, profile) and _is_it_title(j["text"]) and (_age_days(posted) or 0) <= MAX_AGE_DAYS_ATS:
+                if _in_local_city(loc, profile, j["text"]) and _is_local_relevant_title(j["text"], profile) and (_age_days(posted) or 0) <= MAX_AGE_DAYS_ATS:
                     found.append(_job(j["text"], slug.title(), cats.get("location") or city, j["hostedUrl"], "Lever",
                                       "EN", posted, j.get("descriptionPlain", "")[:4000]))
         elif ats == "ashby":
@@ -298,23 +350,24 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
                 return found
             for j in r.json().get("jobs", []):
                 primary_loc = j.get("location") or ""
-                if _in_local_city(primary_loc, profile) and _is_it_title(j["title"]) and (_age_days(j.get("publishedAt", "")) or 0) <= MAX_AGE_DAYS_ATS:
+                if _in_local_city(primary_loc, profile, j["title"]) and _is_local_relevant_title(j["title"], profile) and (_age_days(j.get("publishedAt", "")) or 0) <= MAX_AGE_DAYS_ATS:
                     found.append(_job(j["title"], slug.title(), primary_loc, j["jobUrl"], "Ashby", "EN",
                                       j.get("publishedAt", ""), (j.get("descriptionPlain") or "")[:4000]))
         elif ats == "smartrecruiters":
-            r = requests.get(
-                f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100&city={urllib.parse.quote(city)}",
-                timeout=20,
-            )
-            if r.status_code != 200:
-                return found
-            for j in r.json().get("content", []):
-                lo = j.get("location") or {}
-                loc = f"{lo.get('city', '')}, {lo.get('country', '')}"
-                if _in_local_city(loc, profile) and _is_it_title(j.get("name", "")) and (_age_days(j.get("releasedDate", "")) or 0) <= MAX_AGE_DAYS_ATS:
-                    comp = (j.get("company") or {}).get("name") or slug
-                    found.append(_job(j["name"], comp, loc, f"https://jobs.smartrecruiters.com/{slug}/{j['id']}", "SmartRecruiters",
-                                      "EN", j.get("releasedDate", "")))
+            for target_city in get_target_cities(profile) or [city]:
+                r = requests.get(
+                    f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100&city={urllib.parse.quote(target_city)}",
+                    timeout=20,
+                )
+                if r.status_code != 200:
+                    continue
+                for j in r.json().get("content", []):
+                    lo = j.get("location") or {}
+                    loc = f"{lo.get('city', '')}, {lo.get('country', '')}"
+                    if _in_local_city(loc, profile, j.get("name", "")) and _is_local_relevant_title(j.get("name", ""), profile) and (_age_days(j.get("releasedDate", "")) or 0) <= MAX_AGE_DAYS_ATS:
+                        comp = (j.get("company") or {}).get("name") or slug
+                        found.append(_job(j["name"], comp, loc, f"https://jobs.smartrecruiters.com/{slug}/{j['id']}", "SmartRecruiters",
+                                          "EN", j.get("releasedDate", "")))
         elif ats == "workable":
             r = requests.get(f"https://apply.workable.com/api/v1/widget/accounts/{slug}", timeout=20)
             if r.status_code != 200:
@@ -322,7 +375,7 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
             data = r.json()
             for j in data.get("jobs", []):
                 loc = f"{j.get('city', '')}, {j.get('country', '')}"
-                if _in_local_city(loc, profile) and _is_it_title(j["title"]) and (_age_days(j.get("published_on", "")) or 0) <= MAX_AGE_DAYS_ATS:
+                if _in_local_city(loc, profile, j["title"]) and _is_local_relevant_title(j["title"], profile) and (_age_days(j.get("published_on", "")) or 0) <= MAX_AGE_DAYS_ATS:
                     found.append(_job(j["title"], data.get("name") or slug, loc, j["url"], "Workable", "EN",
                                       j.get("published_on", ""), _clean_html(j.get("description", ""))))
         elif ats == "teamtailor":
@@ -338,7 +391,7 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
                 except Exception:
                     posted = ""
                 text = f"{locs} {item.findtext('description') or ''}"
-                if (_in_local_city(locs, profile) or (not locs and _in_local_city(text, profile))) and _is_it_title(title) \
+                if (_in_local_city(locs, profile) or (not locs and _in_local_city(text, profile))) and _is_local_relevant_title(title, profile) \
                         and (_age_days(posted) if posted else 0) <= MAX_AGE_DAYS_ATS:
                     comp_name = (slug.split(".")[-2] if "." in slug else slug).title()
                     found.append(_job(title, comp_name, locs or city, (item.findtext("link") or "").strip(),
@@ -356,7 +409,7 @@ def search_company_boards(profile: Dict, log=print) -> List[Dict]:
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         for res in pool.map(lambda a: _fetch_company(a[0], a[1], profile), tasks):
             out.extend(res)
-    log(f"[Local][Companies] {len(tasks)} local company boards checked: {len(out)} IT postings")
+    log(f"[Local][Companies] {len(tasks)} local company boards checked: {len(out)} local postings")
     return out
 
 

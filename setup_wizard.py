@@ -300,7 +300,8 @@ def main():
         want_remote = True
 
     remote_regions = _ask_list("Allowed remote regions/countries", _default_remote_regions(country)) if want_remote else []
-    city = _ask("Your city (needed for Hybrid/On-site or local tab; leave blank for remote-only)", "")
+    city = _ask("Your primary city (needed for Hybrid/On-site or local tab; leave blank for remote-only)", "")
+    extra_cities = _ask_list("Additional target cities, if any (optional)", []) if city else []
     city_aliases = _ask_list(f"Allowed neighborhoods / aliases for {city}", [city]) if city else []
     blocked_towns = _ask_list("Nearby towns to EXCLUDE for Hybrid/On-site (optional)", []) if city and (want_hybrid or want_onsite) else []
     allow_freelance = _ask_bool("Include Freelance / B2B contractor roles? (No = permanent employee only)", default=False)
@@ -343,6 +344,7 @@ def main():
             "country": country,
             "country_code": _guess_country_code(country),
             "city": city,
+            "extra_cities": extra_cities,
             "city_aliases": city_aliases,
             "blocked_nearby_towns": blocked_towns,
             "remote_regions": remote_regions,
@@ -367,6 +369,7 @@ def main():
                 "counsel", "lawyer", "attorney", "talent community", "partnerships", "rater",
             ],
             "exclude_senior_generic_product": False,
+            "include_all_tech_fields": False,
             "min_salary": min_salary,
             "currency": currency,
         },

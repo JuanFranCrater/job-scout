@@ -97,7 +97,7 @@
   <div id="kpiBar" class="kpi-bar"></div>
   <div class="tabs">
     <button class="tab active" data-tab="jobs">New offers <span id="nJobs" class="count"></span></button>
-    <button class="tab" data-tab="local" id="tabLocal" style="display:none"><span id="lblLocal">📍 Local IT</span> <span id="nLocal" class="count"></span></button>
+    <button class="tab" data-tab="local" id="tabLocal" style="display:none"><span id="lblLocal">📍 Local</span> <span id="nLocal" class="count"></span></button>
     <button class="tab" data-tab="parttime" id="tabParttime" style="display:none">⏱️ Part-Time <span id="nParttime" class="count"></span></button>
     <button class="tab" data-tab="tracker">Tracked applications <span id="nTracker" class="count"></span></button>
   </div>
@@ -140,6 +140,7 @@
   <section id="localView" style="display:none">
     <div class="filters">
       <label>Search <input id="mSearch" placeholder="Company, title..."></label>
+      <label>City <select id="mCity"><option value="">All cities</option></select></label>
       <label>Field <select id="mTag"><option value="">All fields</option></select></label>
       <label>Level
         <select id="mLevel"><option value="">All levels</option><option>Junior</option><option>Mid</option><option>Senior</option><option>Unknown</option></select>
@@ -288,7 +289,18 @@ const PLATFORM_ICONS = {
 };
 
 function primaryCat() { return cfg.primary_category || "Primary"; }
-function localCityName() { return cfg.city || "Local"; }
+function localCityName() {
+  const cities = [cfg.city, ...(cfg.extra_cities || [])].filter(Boolean);
+  return cities.length ? cities.join(" / ") : "Local";
+}
+function extractCityLabel(loc) {
+  const raw = String(loc || "");
+  const low = raw.toLowerCase();
+  const targets = [cfg.city, ...(cfg.extra_cities || [])].filter(Boolean);
+  const hit = targets.find(t => low.includes(String(t).toLowerCase()));
+  if (hit) return hit;
+  return raw.split(",")[0].replace(/\(.*?\)/g, "").trim() || "Other";
+}
 
 function platformBadge(source) {
   const key = String(source || "").toLowerCase();
@@ -445,7 +457,7 @@ function renderKPIs() {
     <div class="kpi" id="kpiHighFit"><div class="k-val" style="color:#6ee7b7">🔥 ${highFit}</div><div class="k-lbl">High-fit offers (≥ 7.5)</div></div>
     <div class="kpi" id="kpiFresh"><div class="k-val" style="color:#fcd34d">⚡ ${fresh48}</div><div class="k-lbl">Posted in last 48h</div></div>
     <div class="kpi" id="kpiPrimary"><div class="k-val" style="color:#93c5fd">🎯 ${primCnt}</div><div class="k-lbl">${esc(primaryCat())} active</div></div>
-    ${showLocal ? `<div class="kpi" id="kpiLocal"><div class="k-val" style="color:#f9a8d4">📍 ${localActive}</div><div class="k-lbl">${esc(localCityName())} IT active</div></div>` : ""}
+    ${showLocal ? `<div class="kpi" id="kpiLocal"><div class="k-val" style="color:#f9a8d4">📍 ${localActive}</div><div class="k-lbl">${esc(localCityName())} Local active</div></div>` : ""}
     ${showPt ? `<div class="kpi" id="kpiParttime"><div class="k-val" style="color:#67e8f9">⏱️ ${parttimeActive}</div><div class="k-lbl">Part-Time active</div></div>` : ""}
     <div class="kpi" id="kpiWarm"><div class="k-val" style="color:#c4b5fd">👀 ${warmLeads}</div><div class="k-lbl">Warm leads (In process / Viewed)</div></div>
   `;
@@ -509,10 +521,13 @@ function load() {
   const showLocal = (cfg.features && cfg.features.local_city_tab) || localJobs.length > 0;
   const showPt = (cfg.features && cfg.features.parttime_tab) || parttimeJobs.length > 0;
   $("#tabLocal").style.display = showLocal ? "" : "none";
-  $("#lblLocal").textContent = `📍 ${localCityName()} IT`;
+  $("#lblLocal").textContent = `📍 ${localCityName()} Local`;
   $("#tabParttime").style.display = showPt ? "" : "none";
 
-  $("#mTag").innerHTML = '<option value="">All fields</option>' + ALL_TAGS.map(t => `<option value="${t}">${t} (${localJobs.filter(j => (j.tags || []).includes(t)).length})</option>`).join("");
+  const localCities = [...new Set(localJobs.map(j => extractCityLabel(j.location)))].sort();
+  $("#mCity").innerHTML = '<option value="">All cities</option>' + localCities.map(c => `<option value="${esc(c)}">${esc(c)} (${localJobs.filter(j => extractCityLabel(j.location) === c).length})</option>`).join("");
+  const localTags = [...new Set(localJobs.flatMap(j => j.tags || []))].sort();
+  $("#mTag").innerHTML = '<option value="">All fields</option>' + localTags.map(t => `<option value="${esc(t)}">${esc(t)} (${localJobs.filter(j => (j.tags || []).includes(t)).length})</option>`).join("");
   $("#mStatus").textContent = data.local_generated_at ? `${localCityName()} refreshed: ${data.local_generated_at.replace("T", " ")}` : "";
   const ptSectors = [...new Set(parttimeJobs.map(j => j.sector || "Other"))].sort();
   $("#pSector").innerHTML = '<option value="">All sectors</option>' + ptSectors.map(s => `<option value="${esc(s)}">${esc(s)} (${parttimeJobs.filter(j => (j.sector || "Other") === s).length})</option>`).join("");
@@ -526,7 +541,8 @@ function load() {
   const countryOpts = [...countryMap.entries()].sort((a, b) => (a[0] === "?") - (b[0] === "?") || a[1].localeCompare(b[1]));
   $("#fJobCountry").innerHTML = '<option value="">All countries</option>' +
     countryOpts.map(([code, name]) => `<option value="${esc(code)}">${code === "?" ? "? Unknown" : esc(name)} (${allJobs.filter(j => getCountries(j).some(c => (c.code || "?") === code)).length})</option>`).join("");
-  $("#fJobTag").innerHTML = '<option value="">All fields</option>' + ALL_TAGS.map(t => `<option value="${t}">${t} (${allJobs.filter(j => (j.tags || []).includes(t)).length})</option>`).join("");
+  const jobTags = [...new Set(allJobs.flatMap(j => j.tags || []))].sort();
+  $("#fJobTag").innerHTML = '<option value="">All fields</option>' + jobTags.map(t => `<option value="${esc(t)}">${esc(t)} (${allJobs.filter(j => (j.tags || []).includes(t)).length})</option>`).join("");
 
   renderKPIs();
   renderLocal();
@@ -631,11 +647,11 @@ function wireCardActions() {
 }
 
 function renderLocal() {
-  const tagF = $("#mTag").value, lvlF = $("#mLevel").value, minS = parseFloat($("#mMinScore").value || "0");
+  const cityF = $("#mCity").value, tagF = $("#mTag").value, lvlF = $("#mLevel").value, minS = parseFloat($("#mMinScore").value || "0");
   const q = $("#mSearch").value.trim().toLowerCase(), sortMode = $("#mSort").value, triageMode = $("#mTriage").value;
   const list = localJobs
     .map(j => ({ ...j, _cat: getJobCategory(j), _freelance: isFreelance(j), _score: getJobScore(j) }))
-    .filter(j => matchesTriage(j, triageMode) && (!tagF || (j.tags || []).includes(tagF)) && (!lvlF || (j.level || "Unknown") === lvlF) && j._score >= minS &&
+    .filter(j => matchesTriage(j, triageMode) && (!cityF || extractCityLabel(j.location) === cityF) && (!tagF || (j.tags || []).includes(tagF)) && (!lvlF || (j.level || "Unknown") === lvlF) && j._score >= minS &&
       (!q || `${j.company} ${j.title} ${j.location}`.toLowerCase().includes(q)));
   list.sort((a, b) => {
     const aSaved = getTriage(a) === "saved" ? 1 : 0, bSaved = getTriage(b) === "saved" ? 1 : 0;
@@ -741,8 +757,8 @@ function renderTracker() {
 }
 
 document.querySelectorAll(".tab").forEach(b => b.onclick = () => switchTab(b.dataset.tab));
-["mSearch", "mTag", "mLevel", "mMinScore", "mTriage", "mSort"].forEach(id => $("#" + id).addEventListener("input", renderLocal));
-$("#mClear").onclick = () => { $("#mSearch").value = ""; $("#mTag").value = ""; $("#mLevel").value = ""; $("#mMinScore").value = "0"; $("#mTriage").value = "active"; $("#mSort").value = "score"; renderLocal(); };
+["mSearch", "mCity", "mTag", "mLevel", "mMinScore", "mTriage", "mSort"].forEach(id => $("#" + id).addEventListener("input", renderLocal));
+$("#mClear").onclick = () => { $("#mSearch").value = ""; $("#mCity").value = ""; $("#mTag").value = ""; $("#mLevel").value = ""; $("#mMinScore").value = "0"; $("#mTriage").value = "active"; $("#mSort").value = "score"; renderLocal(); };
 ["pSearch", "pSector", "pSource", "pFresh", "pTriage", "pSort", "pHideComm"].forEach(id => {
   const el = $("#" + id);
   el.addEventListener(el.type === "checkbox" ? "change" : "input", renderParttime);

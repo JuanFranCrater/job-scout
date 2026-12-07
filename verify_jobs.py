@@ -61,14 +61,23 @@ COUNTRY_RULES = [
 
 # Language-blocker patterns keyed by language name (skipped if the user speaks that language)
 LANGUAGE_BLOCKER_PATTERNS = {
-    "german": r"\b(?:fluent(?:\s+in)?\s+german|german\s+(?:required|mandatory|fluent|c1|c2|native)|deutsch(?:kenntnisse|sprachig)|sehr gute deutsch|flie[ßs]end(?:es)? deutsch|con alem[áa]n|alem[áa]n\s+(?:alto|nativo|imprescindible))\b",
-    "french": r"\b(?:fluent(?:\s+in)?\s+french|french\s+(?:required|mandatory|fluent|c1|c2|native)|fran[çc]ais\s+(?:courant|natif|obligatoire)|ma[îi]trise du fran[çc]ais|con franc[ée]s|franc[ée]s\s+(?:alto|nativo|imprescindible))\b",
-    "dutch": r"\b(?:fluent(?:\s+in)?\s+dutch|dutch\s+(?:required|mandatory|fluent|c1|c2|native)|nederlands\s+(?:vereist|vloeiend))\b",
-    "italian": r"\b(?:fluent(?:\s+in)?\s+italian|italian\s+(?:required|mandatory|fluent|c1|c2|native))\b",
-    "polish": r"\b(?:fluent(?:\s+in)?\s+polish|polish\s+(?:required|mandatory|fluent|c1|c2|native))\b",
-    "spanish": r"\b(?:fluent(?:\s+in)?\s+spanish|spanish\s+(?:required|mandatory|fluent|c1|c2|native)|espa[ñn]ol\s+(?:nativo|imprescindible))\b",
-    "portuguese": r"\b(?:fluent(?:\s+in)?\s+portuguese|portuguese\s+(?:required|mandatory|fluent|c1|c2|native))\b",
-    "swedish": r"\b(?:fluent(?:\s+in)?\s+swedish|swedish\s+(?:required|mandatory|fluent|c1|c2|native))\b",
+    "german": r"\b(?:fluent(?:\s+in)?\s+german|native\s+german|german\s+(?:required|mandatory|fluent|c1|c2|native|speaking|speaker)|german-speaking|deutsch(?:kenntnisse|sprachig)|sehr gute deutsch|flie[ßs]end(?:es)? deutsch|con alem[áa]n|hablante de alem[áa]n|alem[áa]n\s+(?:alto|nativo|imprescindible))\b",
+    "french": r"\b(?:fluent(?:\s+in)?\s+french|native\s+french|french\s+(?:required|mandatory|fluent|c1|c2|native|speaking|speaker)|french-speaking|fran[çc]ais\s+(?:courant|natif|obligatoire)|ma[îi]trise du fran[çc]ais|con franc[ée]s|hablante de franc[ée]s|franc[ée]s\s+(?:alto|nativo|imprescindible))\b",
+    "dutch": r"\b(?:fluent(?:\s+in)?\s+dutch|native\s+dutch|dutch\s+(?:required|mandatory|fluent|c1|c2|native|speaking|speaker)|dutch-speaking|nederlands\s+(?:vereist|vloeiend)|con holand[ée]s|con neerland[ée]s)\b",
+    "italian": r"\b(?:fluent(?:\s+in)?\s+italian|native\s+italian|italian\s+(?:required|mandatory|fluent|c1|c2|native|speaking|speaker)|italian-speaking|con italiano|italiano\s+(?:alto|nativo|imprescindible))\b",
+    "polish": r"\b(?:fluent(?:\s+in)?\s+polish|native\s+polish|polish\s+(?:required|mandatory|fluent|c1|c2|native|speaking|speaker)|polish-speaking)\b",
+    "spanish": r"\b(?:fluent(?:\s+in)?\s+spanish|native\s+spanish|spanish\s+(?:required|mandatory|fluent|c1|c2|native|speaking|speaker)|spanish-speaking|espa[ñn]ol\s+(?:nativo|imprescindible))\b",
+    "portuguese": r"\b(?:fluent(?:\s+in)?\s+portuguese|native\s+portuguese|portuguese\s+(?:required|mandatory|fluent|c1|c2|native|speaking|speaker)|portuguese-speaking)\b",
+    "swedish": r"\b(?:fluent(?:\s+in)?\s+swedish|native\s+swedish|swedish\s+(?:required|mandatory|fluent|c1|c2|native|speaking|speaker)|swedish-speaking)\b",
+    "japanese": r"\b(?:fluent(?:\s+in)?\s+japanese|native\s+japanese|japanese\s+(?:required|mandatory|fluent|native|speaking|speaker)|japanese-speaking)\b",
+    "chinese": r"\b(?:fluent(?:\s+in)?\s+(?:chinese|mandarin)|native\s+(?:chinese|mandarin)|(?:chinese|mandarin)\s+(?:required|mandatory|fluent|native|speaking|speaker)|(?:chinese|mandarin)-speaking)\b",
+    "korean": r"\b(?:fluent(?:\s+in)?\s+korean|native\s+korean|korean\s+(?:required|mandatory|fluent|native|speaking|speaker)|korean-speaking)\b",
+    "arabic": r"\b(?:fluent(?:\s+in)?\s+arabic|native\s+arabic|arabic\s+(?:required|mandatory|fluent|native|speaking|speaker)|arabic-speaking)\b",
+    "russian": r"\b(?:fluent(?:\s+in)?\s+russian|native\s+russian|russian\s+(?:required|mandatory|fluent|native|speaking|speaker)|russian-speaking)\b",
+    "danish": r"\b(?:fluent(?:\s+in)?\s+danish|native\s+danish|danish\s+(?:required|mandatory|fluent|native|speaking|speaker)|danish-speaking)\b",
+    "norwegian": r"\b(?:fluent(?:\s+in)?\s+norwegian|native\s+norwegian|norwegian\s+(?:required|mandatory|fluent|native|speaking|speaker)|norwegian-speaking)\b",
+    "finnish": r"\b(?:fluent(?:\s+in)?\s+finnish|native\s+finnish|finnish\s+(?:required|mandatory|fluent|native|speaking|speaker)|finnish-speaking)\b",
+    "greek": r"\b(?:fluent(?:\s+in)?\s+greek|native\s+greek|greek\s+(?:required|mandatory|fluent|native|speaking|speaker)|greek-speaking)\b",
 }
 
 
@@ -447,6 +456,23 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 print("    -> rejected: stale (>7d), aggregator or unreachable")
                 stats["stale"] += 1
                 continue
+
+            # Guard against LinkedIn f_WT=2 false-positives (on-site jobs in another city mixed into remote search)
+            if job.get("linkedin_wt_remote"):
+                city_terms = get_city_terms(profile)
+                in_target_city = bool(city_terms and any(t in (job.get("location") or "").lower() for t in city_terms))
+                desc_full = f"{job.get('title', '')} {description or job.get('description', '')}"
+                genuinely_remote = bool(
+                    re.search(r"\b(100\s*%\s*(?:remote|remoto|teletrabajo)|fully?\s+remote|remote|remoto|teletrabajo|work\s+from\s+home|desde\s+casa)\b", desc_full, re.I)
+                ) and not bool(
+                    re.search(r"\b(100\s*%\s*presencial|fully\s+on-?site|on-?site\s+only|trabajo\s+presencial|puesto\s+presencial)\b", desc_full, re.I)
+                )
+                if not in_target_city and not genuinely_remote:
+                    print(f"    -> rejected: LinkedIn f_WT=2 false-positive (on-site outside target cities: {job.get('location')})")
+                    stats["stale"] += 1
+                    continue
+                if genuinely_remote and "remote" not in (job.get("location") or "").lower():
+                    job["location"] = f"{job['location']} (remote)"
 
             job.update(
                 date_posted=date_posted,

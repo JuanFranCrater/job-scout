@@ -20,6 +20,7 @@
     "country": "United States",
     "country_code": "US",
     "city": "Austin",
+    "extra_cities": [],
     "city_aliases": ["Austin", "Austin, TX"],
     "blocked_nearby_towns": [],
     "remote_regions": ["United States", "USA", "US", "North America", "Worldwide", "Anywhere", "Global"]
@@ -68,6 +69,7 @@
       "talent community", "partnerships", "rater"
     ],
     "exclude_senior_generic_product": false,
+    "include_all_tech_fields": false,
     "min_salary": null,
     "currency": "USD"
   },
