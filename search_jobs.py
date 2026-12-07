@@ -257,7 +257,7 @@ def _search_manfred(page: Page, lang: str = "ES") -> List[Dict]:
             href = urllib.parse.urljoin("https://www.getmanfred.com", a.get("href") or "")
             slug = href.rstrip("/").split("/")[-1]
             if text and slug and not slug.isdigit():
-                jobs.append(_job(slug.replace("-", " "), "", text, href, "Manfred", lang))
+                jobs.append(_job(slug.replace("-", " "), "", re.sub(r"^\s*ver\s+oferta\s+", "", text, flags=re.I)[:160], href, "Manfred", lang))
     except Exception as e:
         print(f"[Manfred]: {e}")
     return jobs
