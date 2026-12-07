@@ -20,7 +20,7 @@ python --version   # or python3 --version (needs 3.10+)
 
 ### Step 1.2 — Clone & Create a Virtual Environment
 ```bash
-git clone <YOUR_REPO_URL> job-scout
+git clone https://github.com/JuanFranCrater/job-scout.git job-scout
 cd job-scout
 
 # Create virtual environment
