@@ -11,23 +11,35 @@ from typing import Any, Iterable, Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 _LANG_STOPWORDS = {
-    "DE": ("und", "der", "die", "das", "wir", "sie", "ein", "eine", "mit", "für", "bei", "ihre", "deine", "erfahrung", "kenntnisse"),
-    "FR": ("et", "les", "des", "une", "pour", "nous", "vous", "dans", "avec", "votre", "expérience", "poste"),
-    "ES": ("y", "los", "las", "una", "para", "con", "nuestro", "experiencia", "puesto", "empresa", "somos"),
-    "PT": ("e", "os", "uma", "para", "com", "nosso", "experiência", "vaga", "empresa", "somos", "você", "equipa", "equipe"),
-    "NL": ("en", "het", "een", "voor", "wij", "jij", "ervaring", "bij", "met", "onze"),
-    "IT": ("e", "gli", "una", "per", "con", "nostro", "esperienza", "azienda", "siamo", "lavoro"),
-    "EN": ("and", "the", "with", "for", "our", "you", "your", "experience", "team", "will", "are"),
+    "DE": ("und", "der", "die", "das", "wir", "sie", "ein", "eine", "mit", "für", "bei", "ihre", "deine", "erfahrung", "kenntnisse", "suchen", "aufgaben"),
+    "FR": ("et", "les", "des", "une", "pour", "nous", "vous", "dans", "avec", "votre", "expérience", "poste", "notre", "recherchons"),
+    "ES": ("y", "de", "la", "el", "los", "las", "una", "un", "para", "con", "por", "del", "al", "que", "se", "como", "más", "sobre", "tu", "tus", "nuestro", "nuestra", "nuestros", "experiencia", "puesto", "empresa", "somos", "buscamos", "ofrecemos", "equipo", "trabajo"),
+    "PT": ("os", "uma", "para", "com", "nosso", "nossa", "experiência", "vaga", "empresa", "somos", "você", "equipa", "equipe", "trabalho", "também", "mais"),
+    "NL": ("het", "een", "voor", "wij", "jij", "ervaring", "bij", "met", "onze", "van", "ook", "werken", "functie", "zoeken"),
+    "IT": ("gli", "una", "per", "con", "nostro", "esperienza", "azienda", "siamo", "lavoro", "anche", "della", "cerchiamo"),
+    "EN": ("and", "the", "with", "for", "our", "you", "your", "experience", "team", "will", "are", "from", "this", "that"),
 }
+
+_ES_TITLE_HINTS = re.compile(
+    r"\b(?:desarrollador(?:/?a)?|ingenier[oa](?:/?a)?|programador(?:/?a)?|consultor(?:/?a)?|"
+    r"t[eé]cnic[oa](?:/?a)?|analista|arquitect[oa]|vendedor(?:/?a)?|dependient[ea]|camarer[oa]|"
+    r"ayudante|auxiliar|docente|maestr[oa]|profesor(?:/?a)?|psic[oó]log[oa]|veterinari[oa]|"
+    r"emplead[oa]|teletrabajo|media\s+jornada|jornada\s+parcial|tiempo\s+parcial)\b",
+    re.IGNORECASE,
+)
 
 
 def guess_language(title: str, description: str = "") -> str:
     """Cheap stopword-based language guess ('EN', 'DE', 'FR', 'ES', 'PT', 'NL', 'IT'); defaults to 'EN'."""
     title_l = (title or "").lower()
-    if re.search(r"\(m\s*/\s*[wf]\s*/\s*[dx]\)|\(w\s*/\s*m\s*/\s*d\)|\(f\s*/\s*h\)|\(h\s*/\s*f\)", title_l):
-        return "DE" if re.search(r"[mw]\s*/\s*[wm]\s*/\s*[dx]", title_l) else "FR"
     words = re.findall(r"[^\W\d_]+", f"{title_l} {(description or '')[:1500].lower()}")
     if len(words) < 12:
+        if re.search(r"\(m\s*/\s*w\s*/\s*d\)|\(w\s*/\s*m\s*/\s*d\)", title_l):
+            return "DE"
+        if re.search(r"\(f\s*/\s*h\)|\(h\s*/\s*f\)", title_l):
+            return "FR"
+        if _ES_TITLE_HINTS.search(title_l):
+            return "ES"
         return "EN"
     counts = {lang: 0 for lang in _LANG_STOPWORDS}
     for w in words:
@@ -97,6 +109,17 @@ def any_word_in(terms: Iterable[str], text: str) -> bool:
 
 
 _SHORT_ROLE_TOKENS = {"ai", "ia", "qa", "ml", "bi", "ux", "ui", "pm", "po", "it"}
+_GENERIC_HEAD_NOUNS = {
+    "engineer", "developer", "manager", "lead", "architect", "analyst",
+    "specialist", "consultant", "designer", "ingeniero", "ingeniera",
+    "desarrollador", "desarrolladora", "programador", "programadora",
+}
+_SAFE_INTERVENING_WORDS = {
+    "senior", "sr", "staff", "principal", "lead", "junior", "jr", "mid",
+    "associate", "ii", "iii", "iv", "software", "full", "stack", "fullstack",
+    "web", "technical", "tech", "ai", "ia", "cloud", "platform", "core",
+    "de", "en", "y", "and",
+}
 
 
 def role_tokens(role: str) -> list:
@@ -105,29 +128,81 @@ def role_tokens(role: str) -> list:
 
 
 def role_matches(role: str, text: str) -> bool:
-    """Whole-phrase match, or every significant word of a multi-word role present in `text`."""
+    """Whole-phrase match, or every significant word of a multi-word role present in `text`.
+    For short 2-word generic titles like 'Product Engineer', rejects unrelated intervening
+    specialties (e.g. 'Product Security Engineer' or 'Product Applications Engineer')."""
     role = (role or "").strip().lower()
     if not role:
         return False
     if word_in(role, text):
         return True
     words = role_tokens(role)
-    return len(words) >= 2 and all(word_in(w, text) for w in words)
+    if len(words) < 2 or not all(word_in(w, text) for w in words):
+        return False
+    if len(words) == 2 and words[1] in _GENERIC_HEAD_NOUNS:
+        # Allow only safe modifiers between the 2 words (in either order)
+        text_tokens = re.findall(r"[\w\+\#&]+", (text or "").lower())
+        pos0 = [i for i, t in enumerate(text_tokens) if t == words[0]]
+        pos1 = [i for i, t in enumerate(text_tokens) if t == words[1]]
+        for i in pos0:
+            for j in pos1:
+                lo, hi = (i, j) if i < j else (j, i)
+                between = text_tokens[lo + 1 : hi]
+                if len(between) <= 2 and all(b in _SAFE_INTERVENING_WORDS for b in between):
+                    return True
+        return False
+    return True
+
+
+_SENIORITY_DEDUP_TOKENS = {
+    "junior", "jr", "mid", "medior", "senior", "sr", "staff", "principal", "lead", "head", "director", "ii", "iii", "iv",
+}
+_COMPANY_DEDUP_NOISE_RE = re.compile(
+    r"\b(?:s\.?l\.?u?\.?|s\.?a\.?|inc\.?|llc|ltd|gmbh|b\.?v\.?|sas|group|espa[ñn]a|spain|iberia|latam|usa|uk)\b",
+    re.IGNORECASE,
+)
+
+
+def _dedup_company_norm(company: str) -> str:
+    base = (company or "").split("/")[0]
+    cleaned = _COMPANY_DEDUP_NOISE_RE.sub(" ", base)
+    return re.sub(r"\W+", "", cleaned.lower())
+
+
+def _title_dedup_tokens(title: str) -> set:
+    return {t for t in re.findall(r"[a-z0-9]+", (title or "").lower()) if len(t) >= 2}
 
 
 def dedup_company_title(jobs: list) -> list:
-    """Drops repeated postings with the same company and title (different URLs); keeps the first of each.
-    Postings without a company are never merged. Sort `jobs` best-first before calling."""
-    seen = set()
+    """Drops repeated postings with the same company and identical or near-identical title
+    (different URLs/sources); keeps the first of each. Postings without a company are never merged.
+    Sort `jobs` best-first before calling."""
+    seen_exact = set()
+    seen_by_company: dict = {}
     out = []
     for j in jobs:
-        company = re.sub(r"\W+", "", (j.get("company") or "").lower())
+        company = _dedup_company_norm(j.get("company") or "")
         title = re.sub(r"\W+", "", (j.get("title") or "").lower())
         if company and title:
             key = (company, title)
-            if key in seen:
+            if key in seen_exact:
                 continue
-            seen.add(key)
+            toks = _title_dedup_tokens(j.get("title") or "")
+            sen = toks & _SENIORITY_DEDUP_TOKENS
+            is_fuzzy_dup = False
+            for prev_toks, prev_sen in seen_by_company.get(company, []):
+                if sen != prev_sen:
+                    continue
+                if len(toks) >= 3 and len(prev_toks) >= 3:
+                    inter = len(toks & prev_toks)
+                    union = len(toks | prev_toks)
+                    if (toks.issubset(prev_toks) or prev_toks.issubset(toks)) and inter / union >= 0.75:
+                        is_fuzzy_dup = True
+                        break
+            if is_fuzzy_dup:
+                continue
+            seen_exact.add(key)
+            seen_by_company.setdefault(company, []).append((toks, sen))
         out.append(j)
     return out
 

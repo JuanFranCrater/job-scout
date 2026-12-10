@@ -15,6 +15,7 @@ from config import (
     get_city_terms,
     get_min_match_score,
     load_profile,
+    location_matches_city,
     normalize_company_key,
 )
 from job_scout import (
@@ -38,10 +39,13 @@ from utils import (
 FUZZY_THRESHOLD = 0.90
 SEEN_URLS_FILE = ROOT / "seen_urls.json"
 
-# Freelance wording that is decisive anywhere (title, location, description)
+# Freelance wording that is decisive anywhere (title, location, description).
+# Note: bare Spanish "autónomo" is intentionally excluded here because "perfil autónomo" /
+# "equipo autónomo" means self-directed, not freelance — only contractual forms qualify.
 FREELANCE_PATTERNS = re.compile(
     r"\b(?:freelancer\s+(?:needed|wanted|position|role)|freelance\s+(?:role|position|contract|basis|opportunity|project|consultant)|"
-    r"this\s+is\s+a\s+freelance|autónomo|autonomo|b2b\s+contract|contractor\s+role|"
+    r"this\s+is\s+a\s+freelance|(?:contrato|modalidad|alta|facturar|r[eé]gimen|como|relaci[oó]n)\s+(?:de\s+)?aut[oó]nomos?|"
+    r"freelance\s*[/\-]\s*aut[oó]nomo|aut[oó]nomo\s*[/\-]\s*freelance|b2b\s+contract|contractor\s+role|"
     r"independent\s+contractor|contrato\s+mercantil|por\s+cuenta\s+propia|c2c|1099|"
     r"commission-only|commission\s+only)\b",
     re.IGNORECASE,
@@ -68,7 +72,7 @@ COUNTRY_RULES = [
     ("BE", "Belgium", "🇧🇪", r"\b(?:belgium|brussels|antwerp)\b"),
     ("DK", "Denmark", "🇩🇰", r"\b(?:denmark|copenhagen)\b"),
     ("NO", "Norway", "🇳🇴", r"\b(?:norway|oslo)\b"),
-    ("US", "USA", "🇺🇸", r"\b(?:united states|usa|san francisco|new york|seattle|boston|austin|chicago|los angeles)\b"),
+    ("US", "USA", "🇺🇸", r"\b(?:united states|usa|u\.s\.a?\.?|us-remote|san francisco|new york|seattle|boston|austin|chicago|los angeles)\b|(?-i:\bUS\b)"),
     ("CA", "Canada", "🇨🇦", r"\b(?:canada|toronto|vancouver|montreal)\b"),
     ("AU", "Australia", "🇦🇺", r"\b(?:australia|sydney|melbourne)\b"),
     ("BR", "Brazil", "🇧🇷", r"\b(?:brazil|brasil|são paulo|sao paulo|rio de janeiro)\b"),
@@ -177,7 +181,7 @@ def classify_job_category(job: Dict, profile: Optional[Dict] = None) -> str:
 
 
 def detect_countries(job: Dict) -> List[Dict[str, str]]:
-    """Detects the country/countries of the offer or company/team."""
+    """Detects the country/countries of the offer or company/team (location first, then description)."""
     found: List[Dict[str, str]] = []
     seen_codes = set()
 
@@ -186,26 +190,35 @@ def detect_countries(job: Dict) -> List[Dict[str, str]]:
             seen_codes.add(code)
             found.append({"code": code, "name": name, "flag": flag})
 
-    desc_full = (job.get("description") or "").lower()
-    for m in re.finditer(
-        r"(?:headquartered|headquarters|based|hq|offices?|sede|ubicad[oa]s?|con sede)\s+(?:is\s+)?(?:in|en)\s+([^.\n;]{0,50})",
-        desc_full,
-    ):
-        for code, name, flag, pat in COUNTRY_RULES:
-            if re.search(pat, m.group(1), re.IGNORECASE):
-                _add(code, name, flag)
-
-    primary_text = f"{job.get('title', '')} {job.get('location', '')} {job.get('url', '')} {job.get('final_url', '')}".lower()
+    primary_text = f"{job.get('title', '')} {job.get('location', '')} {job.get('url', '')} {job.get('final_url', '')}"
     for code, name, flag, pat in COUNTRY_RULES:
         if re.search(pat, primary_text, re.IGNORECASE):
             _add(code, name, flag)
 
+    desc_raw = job.get("description") or ""
+    if len(found) < 4:
+        for m in re.finditer(
+            r"(?:headquartered|headquarters|based|hq|offices?|sede|ubicad[oa]s?|con sede)\s+(?:is\s+)?(?:in|en)\s+([^.\n;]{0,60})",
+            desc_raw,
+            re.IGNORECASE,
+        ):
+            for code, name, flag, pat in COUNTRY_RULES:
+                if re.search(pat, m.group(1), re.IGNORECASE):
+                    _add(code, name, flag)
+
     if not found:
         for code, name, flag, pat in COUNTRY_RULES:
-            if re.search(pat, desc_full, re.IGNORECASE):
+            if re.search(pat, desc_raw, re.IGNORECASE):
                 _add(code, name, flag)
                 if len(found) >= 3:
                     break
+
+    if not found:
+        loc_blob = f"{job.get('location', '')} {job.get('title', '')}".lower()
+        if re.search(r"\b(?:europe|europa|european union|eu|emea|cet|cest)\b", loc_blob):
+            _add("EU", "Europe", "🇪🇺")
+        elif re.search(r"\b(?:worldwide|global|anywhere)\b", loc_blob):
+            _add("WORLD", "Worldwide", "🌍")
 
     return found[:4] if found else [{"code": "?", "name": "Unknown", "flag": "🏳️?"}]
 
@@ -288,8 +301,8 @@ def score_job(job: Dict, profile: Optional[Dict] = None) -> Tuple[float, str]:
     blocked_towns = get_blocked_towns(p)
 
     loc_clean = re.sub(r"\s+remote$", "", loc.strip())
-    in_city = bool(city_terms and any(t in loc_clean for t in city_terms))
-    in_blocked = bool(blocked_towns and any(t in loc_clean for t in blocked_towns))
+    in_city = location_matches_city(loc_clean, p)
+    in_blocked = bool(blocked_towns and any(word_in(t, loc_clean) for t in blocked_towns))
 
     trusted_remote = loc.strip().endswith(" remote") or "(100% remote)" in loc
     explicit_100_remote = bool(
@@ -324,7 +337,8 @@ def score_job(job: Dict, profile: Optional[Dict] = None) -> Tuple[float, str]:
     spoken = normalize_languages(cand.get("languages"))
 
     title_lang_blockers = _blocked_languages(title, spoken)
-    lang_blockers = [l for l in _blocked_languages(desc[:2500], spoken) if l not in title_lang_blockers]
+    desc_lang_sample = desc if len(desc) <= 4500 else f"{desc[:2500]}\n{desc[-2000:]}"
+    lang_blockers = [l for l in _blocked_languages(desc_lang_sample, spoken) if l not in title_lang_blockers]
     job["language_blocked"] = bool(title_lang_blockers)
     lang_blockers = title_lang_blockers + lang_blockers
     if lang_blockers:
@@ -351,12 +365,49 @@ def score_job(job: Dict, profile: Optional[Dict] = None) -> Tuple[float, str]:
     return final_score, summary
 
 
+_FUNDING_CONTEXT_RE = re.compile(
+    r"\b(?:raised|raising|funding|valuation|valued|series\s+[a-f]|revenue|arr\b|gmv\b|turnover|"
+    r"volume|loans?\s+worth|market\s+cap|backed\s+by|investors?|seed\s+round|million|billion|millones)\b",
+    re.IGNORECASE,
+)
+_SALARY_HINT_RE = re.compile(
+    r"\b(?:salary|compensation|pay\s+range|base\s+pay|banda\s+salarial|salario|retribuci[oó]n|"
+    r"sueldo|remuneraci[oó]n|gross|brut[oa]s?|annual(?:ly)?|anual(?:es)?|per\s+year|/\s*(?:yr|year|a[ñn]o))\b",
+    re.IGNORECASE,
+)
+_SALARY_AMOUNT_RE = re.compile(
+    r"(?:"
+    r"[€$£]\s?\d{2,3}(?:[.,]\d{3})+|[€$£]\s?\d{2,3}(?:[.,]\d)?\s?[kK]\b|[€$£]\s?[1-9]\d{4,5}\b|"
+    r"\d{2,3}(?:[.,]\d{3})+\s?(?:€|(?:EUR|USD|GBP)\b)|\d{2,3}(?:[.,]\d)?\s?[kK]\s?(?:€|(?:EUR|USD|GBP)\b)|"
+    r"[1-9]\d{4,5}\s?(?:€|(?:EUR|USD|GBP)\b)"
+    r")"
+    r"(?:\s*(?:[-–]|to|and|y|a)\s*"
+    r"(?:[€$£]\s?\d{2,3}(?:[.,]\d{3})+|[€$£]\s?\d{2,3}(?:[.,]\d)?\s?[kK]\b|[€$£]\s?[1-9]\d{4,5}\b|"
+    r"\d{2,3}(?:[.,]\d{3})+\s?(?:€|(?:EUR|USD|GBP)\b)?|\d{2,3}(?:[.,]\d)?\s?[kK]\s?(?:€|(?:EUR|USD|GBP)\b)?|"
+    r"[1-9]\d{4,5}\s?(?:€|(?:EUR|USD|GBP)\b)?))?",
+    re.IGNORECASE,
+)
+
+
 def _salary(text: str) -> str:
-    m = re.search(
-        r"([€$£]\s?\d[\d\.,kK]*\s?(?:[-–]\s?[€$£]?\s?\d[\d\.,kK]*)?|\d[\d\.,]*\s?(?:€|EUR|USD|GBP)(?:\s?[-–]\s?\d[\d\.,]*\s?(?:€|EUR|USD|GBP))?)",
-        text,
-    )
-    return m.group(1) if m else "Not listed"
+    """Extracts an annual salary/range while ignoring funding, valuation, ARR, and revenue figures."""
+    if not text:
+        return "Not listed"
+    best = None
+    for m in _SALARY_AMOUNT_RE.finditer(text):
+        after = text[m.end() : m.end() + 20]
+        if re.match(r"\s*(?:[mMbB]\b|million|billion|millones|mil\s+millones|\+?\s*(?:m|b)\b)", after, re.I):
+            continue
+        ctx = text[max(0, m.start() - 60) : min(len(text), m.end() + 60)]
+        has_sal_hint = bool(_SALARY_HINT_RE.search(ctx))
+        if _FUNDING_CONTEXT_RE.search(ctx) and not has_sal_hint:
+            continue
+        val = re.sub(r"\s+", " ", m.group(0)).strip()
+        if has_sal_hint:
+            return val
+        if best is None:
+            best = val
+    return best or "Not listed"
 
 
 _CURRENCY_SYMBOLS = {"€": "EUR", "$": "USD", "£": "GBP"}
@@ -430,7 +481,7 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
 
     seen_urls_in_batch = set()
     total = len(jobs)
-    stats = {"dup": 0, "tracker": 0, "gmail": 0, "stale": 0, "ok": 0}
+    stats = {"dup": 0, "tracker": 0, "gmail": 0, "fwt2": 0, "stale": 0, "err": 0, "lang": 0, "low": 0, "ok": 0}
     print(f"[Verify] Starting verification of {total} candidate postings...")
 
     pw_ctx = None
@@ -522,23 +573,58 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                             "date_posted": date_posted, "final_url": final_url, "description": description,
                         }
             if not ok:
-                print("    -> rejected: stale (>7d), aggregator or unreachable")
-                stats["stale"] += 1
+                if str(date_posted).startswith("Error:"):
+                    print(f"    -> rejected: transient fetch error ({date_posted})")
+                    stats["err"] += 1
+                else:
+                    print("    -> rejected: stale (>7d), aggregator or unreachable")
+                    stats["stale"] += 1
                 continue
 
-            # Guard against LinkedIn f_WT=2 false-positives (on-site jobs in another city mixed into remote search)
+            # Guard against LinkedIn f_WT=2 false-positives (on-site/hybrid jobs in another city mixed into remote search)
             if job.get("linkedin_wt_remote"):
-                city_terms = get_city_terms(profile)
-                in_target_city = bool(city_terms and any(t in (job.get("location") or "").lower() for t in city_terms))
+                in_target_city = location_matches_city(job.get("location") or "", profile)
                 desc_full = f"{job.get('title', '')} {description or job.get('description', '')}"
-                genuinely_remote = bool(
-                    re.search(r"\b(100\s*%\s*(?:remote|remoto|teletrabajo)|fully?\s+remote|remote|remoto|teletrabajo|work\s+from\s+home|desde\s+casa)\b", desc_full, re.I)
-                ) and not bool(
-                    re.search(r"\b(100\s*%\s*presencial|fully\s+on-?site|on-?site\s+only|trabajo\s+presencial|puesto\s+presencial)\b", desc_full, re.I)
+                strong_remote = bool(
+                    re.search(
+                        r"\b(?:100\s*%\s*(?:remote|remoto|teletrabajo)|full(?:y)?\s+remote|totalmente\s+remoto|"
+                        r"work\s+from\s+anywhere|trabajo\s+en\s+remoto|modalidad\s+100\s*%\s*remota?)\b",
+                        desc_full,
+                        re.I,
+                    )
                 )
+                plain_remote = bool(
+                    re.search(
+                        r"(?<!no\s)(?<!not\s)(?<!non-)(?<!sin\s)\b(?:remote|remoto|teletrabajo|work\s+from\s+home|desde\s+casa)\b",
+                        desc_full,
+                        re.I,
+                    )
+                )
+                explicit_non_remote = bool(
+                    re.search(
+                        r"\b(?:100\s*%\s*presencial|fully\s+on-?site|on-?site\s+only|trabajo\s+presencial|"
+                        r"puesto\s+presencial|no\s+remote|not\s+remote|on-?site\s+versus\s+hybrid|"
+                        r"\d\s+days?\s+(?:a|per)\s+week\s+in\s+(?:the\s+)?office|"
+                        r"\d\s+d[íi]as?\s+(?:a\s+la\s+semana|por\s+semana)\s+(?:en\s+(?:la\s+)?oficina|presencial(?:es)?))\b",
+                        desc_full,
+                        re.I,
+                    )
+                )
+                # Explicit residence requirement in another city (e.g. "100% remoto con residencia en Madrid")
+                m_res = re.search(r"(?:residencia|residir|resident|based|ubicad[oa])\s+(?:en|in)\s+([A-Za-zÁÉÍÓÚÜÑáéíóúüñ\s]{3,30})", desc_full, re.I)
+                other_city_residence = False
+                if m_res:
+                    res_place = m_res.group(1).strip()
+                    other_city_names = ("madrid", "barcelona", "sevilla", "seville", "bilbao", "málaga", "malaga", "zaragoza", "valencia", "granada", "alicante", "murcia")
+                    my_terms = set(get_city_terms(profile))
+                    if any(word_in(c, res_place) and c not in my_terms for c in other_city_names):
+                        other_city_residence = True
+                # Mentions hybrid alongside a specific non-target city without explicit 100% remote
+                mentions_hybrid_local = bool(re.search(r"\b(?:hybrid|h[íi]brid[oa])\b", desc_full, re.I)) and not strong_remote
+                genuinely_remote = (strong_remote or (plain_remote and not mentions_hybrid_local)) and not explicit_non_remote and not other_city_residence
                 if not in_target_city and not genuinely_remote:
-                    print(f"    -> rejected: LinkedIn f_WT=2 false-positive (on-site outside target cities: {job.get('location')})")
-                    stats["stale"] += 1
+                    print(f"    -> rejected: LinkedIn f_WT=2 false-positive (non-remote or other-city residence: {job.get('location')})")
+                    stats["fwt2"] += 1
                     continue
                 if genuinely_remote and "remote" not in (job.get("location") or "").lower():
                     job["location"] = f"{job['location']} (remote)"

@@ -16,6 +16,7 @@ import json
 import re
 import sys
 import time
+import unicodedata
 from typing import Dict, List, Optional, Tuple
 
 import httplib2
@@ -60,11 +61,16 @@ IGNORED_COMPANY_KEYS = get_ignored_company_keys(_PROFILE)
 
 # Bilingual (EN + ES) Gmail search queries for the configured lookback window
 GMAIL_SYNC_QUERIES = [
-    f'newer_than:{LOOKBACK_DAYS}d ("application was sent to" OR "your application was viewed by" OR "your application to" OR "your application for" OR "application for a position at")',
+    f'newer_than:{LOOKBACK_DAYS}d ("application was sent to" OR "your application was viewed by" OR "your application to" OR "your application for" OR "your application at" OR "your application with" OR "application for a position at")',
     f'newer_than:{LOOKBACK_DAYS}d ("thank you for applying" OR "application received" OR "thank you for your interest in" OR "update on your application")',
     f'newer_than:{LOOKBACK_DAYS}d ("tu candidatura" OR "gracias por aplicar" OR "CV ha sido correctamente registrado")',
     f'newer_than:{LOOKBACK_DAYS}d ("tu solicitud" OR "proceso de selección" OR "completa la solicitud para")',
-    f'newer_than:{LOOKBACK_DAYS}d from:(jobs-noreply@linkedin.com OR no-reply@ashbyhq.com OR greenhouse-mail.io OR teamtailor-mail.com OR smartrecruiters.com OR match.jobgether.com OR lever.co OR workablemail.com)',
+    f'newer_than:{LOOKBACK_DAYS}d ("not to move forward" OR "not moving forward" OR "not be moving forward" OR "won\'t be moving forward" OR "not be able to continue" OR "won\'t be proceeding" OR "will not be proceeding" OR "not been selected" OR "pursue other candidates" OR "interview outcome" OR "recruitment process") -in:sent',
+    f'newer_than:{LOOKBACK_DAYS}d (("regret to inform you" OR "sorry to inform you") ("application" OR "interview" OR "position" OR "role" OR "candidacy" OR "recruitment")) -in:sent',
+    f'newer_than:{LOOKBACK_DAYS}d ("no continuar con tu" OR "no seguir adelante" OR "no podremos continuar" OR "no podemos continuar" OR "descartar tu candidatura" OR "lamentamos informarte" OR "no ha sido seleccionada" OR "cerrado el proceso") -in:sent',
+    # Keep direct ATS senders separate from LinkedIn/Jobgether recommendations so high-volume alerts never truncate ATS emails
+    f'newer_than:{LOOKBACK_DAYS}d from:(no-reply@ashbyhq.com OR greenhouse-mail.io OR teamtailor-mail.com OR smartrecruiters.com OR lever.co OR workablemail.com)',
+    f'newer_than:{LOOKBACK_DAYS}d from:(jobs-noreply@linkedin.com OR match.jobgether.com) -subject:("new jobs similar to" OR "similar to" OR "recommended" OR "jobs for you")',
 ]
 
 REJECTION_KEYWORDS_EN = [
@@ -74,8 +80,24 @@ REJECTION_KEYWORDS_EN = [
     "unfortunately, we",
     "unfortunately we",
     "not to move forward",
+    "unable to move forward",
+    "unable to proceed",
+    "won't be proceeding",
+    "will not be proceeding",
+    "not be proceeding",
+    "cannot proceed further",
+    "decided not to proceed",
+    "not to proceed",
+    "not be able to continue",
+    "regret to inform you",
+    "sorry to inform you",
     "other candidates",
     "decided to pursue other",
+    "decided to go with another",
+    "go in a different direction",
+    "go in another direction",
+    "position has been filled",
+    "role has been filled",
     "not been selected",
 ]
 
@@ -83,10 +105,20 @@ REJECTION_KEYWORDS_ES = [
     "no continuar con tu candidatura",
     "no ha sido seleccionada",
     "descartar tu candidatura",
+    "descartado tu candidatura",
     "lamentablemente no",
     "lamentamos informarte",
+    "sentimos informarte",
     "otros candidatos que se ajustan",
     "no seguir adelante",
+    "no podremos continuar",
+    "no podemos continuar",
+    "no continuaremos",
+    "hemos decidido no continuar",
+    "han decidido no continuar",
+    "proceso ha finalizado",
+    "proceso ha sido cerrado",
+    "puesto ha sido cubierto",
     "infelizmente",
     "outros candidatos",
 ]
@@ -110,6 +142,63 @@ AGGREGATOR_DOMAINS = [
 ]
 
 GENERIC_ROLE = "Target Role"
+GENERIC_ROLES = {GENERIC_ROLE, ""}
+
+_GDPR_RETENTION_PHRASES = (
+    "candidate data is retained",
+    "consent to store your data",
+    "keep your details in our talent pool",
+    "retain your personal data",
+    "extended period",
+)
+
+_NON_COMPANY_EMAIL_DOMAINS = {
+    "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
+    "yahoo.com", "icloud.com", "me.com", "proton.me", "protonmail.com",
+    "ashbyhq.com", "greenhouse-mail.io", "us.greenhouse-mail.io", "eu.greenhouse-mail.io",
+    "lever.co", "hire.lever.co", "teamtailor-mail.com", "smartrecruiters.com",
+    "workablemail.com", "linkedin.com", "indeed.com", "infojobs.net",
+    "recruitee-inbox.com", "ats.bizneo.com", "bizneo.com", "career.datagroup.de",
+    "softgarden.io", "jobgether.com", "match.jobgether.com",
+}
+
+_NON_APPLICATION_SENDERS = (
+    "jobalerts-noreply@linkedin.com",
+    "jobs-listings@linkedin.com",
+    "invitations@linkedin.com",
+    "glassdoor.com",
+    "joinrs.com",
+    "getmanfred.com",
+    "noreply@github.com",
+    "googleplay-noreply@google.com",
+)
+
+_ROLE_STOP_WORDS = {
+    "a", "an", "and", "at", "con", "d", "de", "del", "en", "f", "for", "h", "in",
+    "la", "las", "los", "m", "of", "or", "para", "position", "puesto", "role",
+    "the", "w", "with", "x", "y", "all", "genders",
+    "remote", "remoto", "teletrabajo", "hybrid", "hibrido", "onsite", "presencial",
+    "spain", "espana", "emea", "eu", "europe", "100",
+}
+
+_ROLE_SYNONYMS = {
+    "desarrollador": "developer",
+    "desarrolladora": "developer",
+    "programador": "developer",
+    "programadora": "developer",
+    "ingeniero": "engineer",
+    "ingeniera": "engineer",
+    "sr": "senior",
+    "jr": "junior",
+    "movil": "mobile",
+    "moviles": "mobile",
+    "apps": "app",
+}
+
+_LEGAL_SUFFIX_RE = re.compile(
+    r"\b(group|spain|españa|espana|iberia|s\.l\.u\.?|s\.l\.?|s\.a\.?|sl|sa|gmbh|inc|ltd|llc|bv|sas)\b",
+    re.IGNORECASE,
+)
 
 
 # =====================================================================
@@ -225,31 +314,50 @@ def extract_body_html(payload: dict) -> str:
 
 
 _LI_META_CACHE: Dict[str, Optional[Dict]] = {}
+_LI_META_SESSION: Optional[requests.Session] = None
+_LI_META_LAST_TS = 0.0
 
 
 def fetch_linkedin_job_meta(job_id: str) -> Optional[Dict]:
     """Company, real location and description of a LinkedIn job via the public guest endpoint."""
+    global _LI_META_SESSION, _LI_META_LAST_TS
     if job_id in _LI_META_CACHE:
         return _LI_META_CACHE[job_id]
+    if _LI_META_SESSION is None:
+        _LI_META_SESSION = requests.Session()
     meta = None
-    try:
-        r = requests.get(
-            f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}",
-            headers={"User-Agent": "Mozilla/5.0", "Accept-Language": "en"},
-            timeout=15,
-        )
-        if r.status_code == 200:
-            s = BeautifulSoup(r.text, "html.parser")
-            org = s.select_one(".topcard__org-name-link")
-            loc = s.select_one(".topcard__flavor--bullet")
-            desc = s.select_one(".show-more-less-html__markup")
-            meta = {
-                "company": org.get_text(strip=True) if org else "",
-                "location": loc.get_text(strip=True) if loc else "",
-                "description": desc.get_text(" ", strip=True)[:4000] if desc else "",
-            }
-    except Exception:
-        meta = None
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
+    }
+    url = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{job_id}"
+    for attempt in range(2):
+        elapsed = time.time() - _LI_META_LAST_TS
+        if _LI_META_LAST_TS > 0 and elapsed < 0.9:
+            time.sleep(0.9 - elapsed)
+        try:
+            _LI_META_LAST_TS = time.time()
+            r = _LI_META_SESSION.get(url, headers=headers, timeout=15)
+            if r.status_code == 200:
+                s = BeautifulSoup(r.text, "html.parser")
+                org = s.select_one(".topcard__org-name-link, .topcard__flavor a")
+                loc = s.select_one(".topcard__flavor--bullet")
+                desc = s.select_one(".show-more-less-html__markup")
+                meta = {
+                    "company": org.get_text(strip=True) if org else "",
+                    "location": loc.get_text(strip=True) if loc else "",
+                    "description": desc.get_text(" ", strip=True)[:6000] if desc else "",
+                }
+                break
+            if r.status_code == 429 and attempt == 0:
+                time.sleep(4.5)
+                continue
+            break
+        except Exception:
+            if attempt == 0:
+                time.sleep(2.0)
+                continue
+            meta = None
     _LI_META_CACHE[job_id] = meta
     return meta
 
@@ -353,19 +461,96 @@ def extract_jobs_from_gmail_alerts(service, max_age_days: int = 7) -> List[Dict]
     return list(found.values())
 
 
+def _normalize_email_text(text: str) -> str:
+    """Collapses whitespace and normalizes curly apostrophes/quotes for reliable phrase matching."""
+    out = re.sub(r"\s+", " ", text or "").strip().lower()
+    return out.replace("\u2019", "'").replace("\u2018", "'").replace("\u201c", '"').replace("\u201d", '"')
+
+
+def _ascii_lower(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text or "")
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+
+
+def is_gdpr_or_retention_email(subject: str, snippet: str = "", body: str = "") -> bool:
+    """True for post-process GDPR / talent-pool data-retention notices that aren't status updates."""
+    subj_n = _normalize_email_text(subject)
+    full_n = _normalize_email_text(f"{subject} {snippet} {body}")
+    if any(k in full_n for k in REJECTION_KEYWORDS_EN + REJECTION_KEYWORDS_ES):
+        return False
+    if "gdpr" in subj_n or "data retention" in subj_n or "talent pool" in subj_n:
+        return True
+    return any(p in full_n for p in _GDPR_RETENTION_PHRASES)
+
+
+def _extract_email_company_hint(subject: str, sender: str) -> str:
+    """Best-effort company name from subject/sender for tracking ignored/GDPR email dates."""
+    clean_subj = re.sub(r"\s+", " ", subject or "").strip()
+    m = re.search(
+        r"(?:from|at|to|with)\s+([A-Za-z0-9\s\.\-&]+?)(?:$|[\!\|\?,;:\-–—])",
+        clean_subj,
+        re.IGNORECASE,
+    )
+    if m:
+        return m.group(1).strip()
+    sender_name = (sender or "").split("<")[0].strip().strip('"')
+    if sender_name and "no-reply" not in sender_name.lower() and "noreply" not in sender_name.lower():
+        return sender_name
+    return ""
+
+
+def _company_from_recruiter_sender(sender: str, sender_name: str) -> Optional[str]:
+    """If sender looks like a human recruiter on a corporate domain, return the company name from the domain."""
+    m_addr = re.search(r"<([^>\s]+@([^>\s]+))>", sender or "")
+    if not m_addr:
+        return None
+    local_part = _ascii_lower(m_addr.group(1).split("@", 1)[0])
+    domain = m_addr.group(2).lower().strip()
+    if domain in _NON_COMPANY_EMAIL_DOMAINS or any(domain.endswith("." + d) for d in _NON_COMPANY_EMAIL_DOMAINS):
+        return None
+    words = [w for w in re.findall(r"[a-z]{2,}", _ascii_lower(sender_name)) if w not in {"team", "hiring", "talent", "careers", "jobs", "hr", "recruitment", "recruiting"}]
+    if len(words) < 2:
+        return None
+    if not any(len(w) >= 3 and w in local_part for w in words):
+        return None
+    parts = domain.split(".")
+    root = parts[-2] if len(parts) >= 2 else parts[0]
+    root = re.sub(r"-(?:company|group|tech|careers|jobs|hr)$", "", root)
+    root = re.sub(r"(?:group)$", "", root) if len(root) > 8 else root
+    if len(root) >= 3:
+        return root.replace("-", " ").title()
+    return None
+
+
 def parse_application_email(subject: str, sender: str, snippet: str, body: str, date_iso: str) -> Optional[Dict]:
     """Parses EN/ES job application emails to extract company_name, role_title, status, portal, language."""
-    full_text = f"{subject} {snippet} {body}".lower()
+    sender_low = (sender or "").lower()
+    if any(s in sender_low for s in _NON_APPLICATION_SENDERS) or "newsletter" in sender_low:
+        return None
+    subj_low = (subject or "").lower()
+    if subj_low.startswith("new jobs similar to") or any(
+        w in subj_low for w in (
+            "job alert", "alerta de empleo", "nuevas ofertas", "jobs for you",
+            "nuevas vacantes encajan", "nueva vacante encaja",
+        )
+    ):
+        return None
+    if is_gdpr_or_retention_email(subject, snippet, body):
+        return None
+
+    clean_subj = re.sub(r"\s+", " ", subject or "").strip()
+    clean_body = re.sub(r"\s+", " ", body or "").strip()
+    full_text = _normalize_email_text(f"{subject} {snippet} {body}")
     company = None
     role = GENERIC_ROLE
     portal = "Direct / ATS"
     lang = "EN"
 
-    if "linkedin.com" in sender.lower():
+    if "linkedin.com" in sender_low:
         portal = "LinkedIn"
-        m_sent = re.search(r"application was sent to\s+(.+)$", subject, re.IGNORECASE)
-        m_to = re.search(r"application to\s+(.+?)\s+at\s+(.+)$", subject, re.IGNORECASE)
-        m_viewed = re.search(r"application was viewed by\s+(.+)$", subject, re.IGNORECASE)
+        m_sent = re.search(r"application was sent to\s+(.+)$", clean_subj, re.IGNORECASE)
+        m_to = re.search(r"application to\s+(.+?)\s+at\s+(.+)$", clean_subj, re.IGNORECASE)
+        m_viewed = re.search(r"application was viewed by\s+(.+)$", clean_subj, re.IGNORECASE)
 
         if m_to:
             role, company = m_to.group(1).strip(), m_to.group(2).strip()
@@ -380,31 +565,79 @@ def parse_application_email(subject: str, sender: str, snippet: str, body: str, 
         elif m_viewed:
             company = m_viewed.group(1).strip()
 
-    elif "teamtailor" in sender.lower():
+    elif "teamtailor" in sender_low:
         portal = "Teamtailor"
         lang = "ES"
         m_comp = re.search(r"@([a-zA-Z0-9\-]+)\.teamtailor", sender)
         if m_comp:
             company = m_comp.group(1).replace("-", " ").title()
-        m_role = re.search(r"solicitud para\s+(.+)$", subject, re.IGNORECASE)
+        m_role = re.search(r"solicitud para\s+(.+)$", clean_subj, re.IGNORECASE)
         if m_role:
             role = m_role.group(1).strip()
 
     else:
-        m_apply = re.search(
-            r"(?:applying to|interest in|update on your application to|application for a position at|application at|interés en|interes en)\s+\[?([A-Za-z0-9\s\.\-&]+?)\]?(?:$|[\!\|\?,;])",
-            subject,
+        sender_name = sender.split("<")[0].strip().strip('"')
+        m_role_at = re.search(
+            r"(?:interview outcome|interview reminder|schedule your interview|application to|application for)\s*[-–—:!]+\s*(.+?)\s+at\s+([A-Za-z0-9\s\.\-&]+?)(?:$|[\!\|\?,;])",
+            clean_subj,
+            re.IGNORECASE,
+        ) or re.search(
+            r"application as\s+(.+?)\s+at\s+([A-Za-z0-9\s\.\-&]+?)(?:$|[\!\|\?,;])",
+            clean_subj,
             re.IGNORECASE,
         )
-        m_hi = re.search(r"Hi from\s+([A-Za-z0-9\s]+?)!", subject, re.IGNORECASE)
-        if m_apply:
+        m_apply = re.search(
+            r"(?:applying to|interest in|update on your application to|your application to|application for a position at|your application at|application at|interview with|interés en|interes en)\s+\[?([A-Za-z0-9\s\.\-&]+?)\]?(?:$|[\!\|\?,;:\-–—])",
+            clean_subj,
+            re.IGNORECASE,
+        )
+        m_dash = re.search(
+            r"(?:(?:thank you for your application|interview confirmation)\s*[!]?\s*[-–—:]\s*|(?:take home test from|quick update from|update from)\s+)([A-Za-z0-9\s\.\-&]+?)(?:$|[\!\|\?,;])",
+            clean_subj,
+            re.IGNORECASE,
+        )
+        m_hi = re.search(r"Hi from\s+([A-Za-z0-9\s]+?)!", clean_subj, re.IGNORECASE)
+        if m_role_at:
+            role = m_role_at.group(1).strip(" -–—:")
+            company = m_role_at.group(2).split("||")[0].strip(" []-–—")
+        elif m_apply:
             company = m_apply.group(1).split("||")[0].strip(" []-–—")
+            if (
+                sender_name
+                and "no-reply" not in sender_name.lower()
+                and "noreply" not in sender_name.lower()
+                and company.lower().startswith(sender_name.lower())
+                and (len(company) == len(sender_name) or company[len(sender_name)] in (" ", "."))
+            ):
+                company = sender_name
+        elif m_dash:
+            company = m_dash.group(1).split("||")[0].strip(" []-–—")
         elif m_hi:
             company = m_hi.group(1).strip()
-        else:
-            sender_name = sender.split("<")[0].strip().strip('"')
-            if sender_name and "no-reply" not in sender_name.lower() and "noreply" not in sender_name.lower():
-                company = sender_name
+        elif sender_name and "no-reply" not in sender_name.lower() and "noreply" not in sender_name.lower():
+            company = _company_from_recruiter_sender(sender, sender_name) or sender_name
+
+        if role == GENERIC_ROLE and clean_body:
+            m_body_role = (
+                re.search(
+                    r"(?:for|in)\s+(?:the|our)\s+(?:position|role)\s+of\s+([^.!?\n]{3,85}?)(?:\s+at\s+|\s*[.!?\n])",
+                    clean_body,
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r"(?:for|in)\s+(?:the|our)\s+([^.!?\n]{3,85}?)\s+(?:position|role)\b",
+                    clean_body,
+                    re.IGNORECASE,
+                )
+            )
+            if m_body_role:
+                cand_role = m_body_role.group(1).strip(" \"'*-–—:,")
+                if (
+                    3 <= len(cand_role) <= 85
+                    and cand_role.lower() not in ("this", "that", "the", "a", "an", "open", "above", "advertised", "future")
+                    and not cand_role.lower().startswith(("this ", "that ", "an ", "a ", "our ", "your ", "any "))
+                ):
+                    role = cand_role
 
     if not company:
         return None
@@ -433,25 +666,208 @@ def _role_key(role: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (role or "").lower())
 
 
+def _role_token_set(role: str, strip_qualifiers: bool = False) -> set:
+    s = _ascii_lower(role)
+    if strip_qualifiers:
+        s = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", s)
+        s = re.split(r"\s+[-–—|·]\s+", s, maxsplit=1)[0]
+    s = re.sub(r"/a\b", "", s)
+    out = set()
+    for t in re.findall(r"[a-z0-9]+", s):
+        t = _ROLE_SYNONYMS.get(t, t)
+        if t in _ROLE_STOP_WORDS or len(t) <= 1:
+            continue
+        out.add(t)
+    return out
+
+
+def _has_track_conflict(toks_a: set, toks_b: set) -> bool:
+    a_android, b_android = "android" in toks_a, "android" in toks_b
+    a_ios = bool(toks_a & {"ios", "swift", "swiftui", "uikit"})
+    b_ios = bool(toks_b & {"ios", "swift", "swiftui", "uikit"})
+    if (a_android and not a_ios and b_ios and not b_android) or (b_android and not b_ios and a_ios and not a_android):
+        return True
+
+    a_fe = bool(toks_a & {"frontend", "front"}) and "fullstack" not in toks_a
+    b_fe = bool(toks_b & {"frontend", "front"}) and "fullstack" not in toks_b
+    a_be = bool(toks_a & {"backend", "back"}) and "fullstack" not in toks_a
+    b_be = bool(toks_b & {"backend", "back"}) and "fullstack" not in toks_b
+    if (a_fe and not a_be and b_be and not b_fe) or (b_fe and not b_be and a_be and not a_fe):
+        return True
+
+    a_pm = "product" in toks_a and bool(toks_a & {"owner", "manager"}) and not bool(toks_a & {"developer", "engineer"})
+    b_pm = "product" in toks_b and bool(toks_b & {"owner", "manager"}) and not bool(toks_b & {"developer", "engineer"})
+    a_eng = bool(toks_a & {"developer", "engineer"}) and not bool(toks_a & {"owner", "manager"})
+    b_eng = bool(toks_b & {"developer", "engineer"}) and not bool(toks_b & {"owner", "manager"})
+    if (a_pm and b_eng) or (b_pm and a_eng):
+        return True
+    return False
+
+
+def _roles_compatible(role_a: str, role_b: str) -> bool:
+    """True when two role titles describe the same position (ignoring location/work-model/parenthetical variants)."""
+    if not role_a or not role_b:
+        return False
+    if _role_key(role_a) == _role_key(role_b):
+        return True
+    full_a = _role_token_set(role_a, strip_qualifiers=False)
+    full_b = _role_token_set(role_b, strip_qualifiers=False)
+    if not full_a or not full_b or _has_track_conflict(full_a, full_b):
+        return False
+    base_a = _role_token_set(role_a, strip_qualifiers=True)
+    base_b = _role_token_set(role_b, strip_qualifiers=True)
+    if base_a and base_b:
+        if base_a == base_b:
+            return True
+        if len(base_a) >= 2 and base_a.issubset(full_b):
+            return True
+        if len(base_b) >= 2 and base_b.issubset(full_a):
+            return True
+    return False
+
+
 def resolve_tracker_key(tracker: Dict[str, Dict], company_key: str, parsed: Dict) -> str:
     """Tracks separate applications to the same company independently by role."""
     role = parsed["role_title"]
     entries = {k: v for k, v in tracker.items() if k == company_key or k.startswith(company_key + "__")}
     if not entries:
         return company_key
-    if role != GENERIC_ROLE:
+    if role not in GENERIC_ROLES:
         rk = _role_key(role)
         for k, v in entries.items():
             if _role_key(v.get("role_title", "")) == rk:
                 return k
+        compat = [
+            (v.get("date_applied", ""), k)
+            for k, v in entries.items()
+            if _roles_compatible(role, v.get("role_title", ""))
+        ]
+        if compat:
+            prior_compat = [item for item in compat if item[0] <= parsed["date_applied"]]
+            return max(prior_compat)[1] if prior_compat else min(compat)[1]
         for k, v in entries.items():
-            if v.get("role_title") == GENERIC_ROLE:
+            if v.get("role_title", "") in GENERIC_ROLES:
                 return k
         return f"{company_key}__{rk}"
-    prior = [(v["date_applied"], k) for k, v in entries.items() if v["date_applied"] <= parsed["date_applied"]]
+    prior = [(v.get("date_applied", ""), k) for k, v in entries.items() if v.get("date_applied", "") <= parsed["date_applied"]]
     if prior:
         return max(prior)[1]
-    return min((v["date_applied"], k) for k, v in entries.items())[1]
+    return min((v.get("date_applied", ""), k) for k, v in entries.items())[1]
+
+
+def apply_tracker_event(
+    tracker: Dict[str, Dict],
+    company_key: str,
+    parsed: Dict,
+    *,
+    in_process_dates: Optional[Dict[str, str]] = None,
+    ignored_dates_by_company: Optional[Dict[str, set]] = None,
+    allow_in_process: bool = False,
+) -> int:
+    """Applies one email event onto tracker; returns number of created/status-changed entries."""
+    status = parsed["status"]
+    date_str = parsed["last_update_date"]
+    role = parsed["role_title"]
+    in_proc_map = in_process_dates or {}
+    ignored_dates = (ignored_dates_by_company or {}).get(company_key, set())
+
+    if status in ("Rejected", "Rejected*"):
+        entries = {k: v for k, v in tracker.items() if k == company_key or k.startswith(company_key + "__")}
+        target_keys: List[str] = []
+        if entries:
+            if role not in GENERIC_ROLES:
+                for k, v in entries.items():
+                    ex_role = v.get("role_title", "")
+                    if (_roles_compatible(role, ex_role) or ex_role in GENERIC_ROLES) and v.get("date_applied", "") <= date_str:
+                        target_keys.append(k)
+            if not target_keys:
+                target_keys = [resolve_tracker_key(tracker, company_key, parsed)]
+        else:
+            target_keys = [company_key]
+    else:
+        target_keys = [resolve_tracker_key(tracker, company_key, parsed)]
+
+    changes = 0
+    for tkey in target_keys:
+        if tkey not in tracker:
+            tracker[tkey] = dict(parsed)
+            changes += 1
+            continue
+
+        ex = tracker[tkey]
+        if parsed["date_applied"] and parsed["date_applied"] < ex.get("date_applied", "9999"):
+            ex["date_applied"] = parsed["date_applied"]
+
+        cur = ex.get("status", "")
+        cur_upd = ex.get("last_update_date", "")
+        is_newer_or_same = date_str >= cur_upd
+
+        if status in ("Rejected", "Rejected*"):
+            if cur == "In process":
+                in_proc_floor = in_proc_map.get(tkey, "")
+                has_newer_interview = bool(in_proc_floor and date_str < in_proc_floor)
+                date_after_apply = date_str >= ex.get("date_applied", "")
+                upd_was_ignored = cur_upd in ignored_dates
+                can_reject = date_after_apply and not has_newer_interview and (
+                    is_newer_or_same or upd_was_ignored or (bool(in_proc_floor) and date_str >= in_proc_floor)
+                )
+                if can_reject:
+                    ex["status"] = status
+                    ex["last_update_date"] = date_str if (upd_was_ignored and date_str < cur_upd) else max(cur_upd, date_str)
+                    changes += 1
+            elif cur != "Rejected*" and date_str >= ex.get("date_applied", ""):
+                if cur != status:
+                    ex["status"] = status
+                    changes += 1
+                if is_newer_or_same:
+                    ex["last_update_date"] = date_str
+        elif status == "In process" and allow_in_process:
+            if is_newer_or_same:
+                ex["last_update_date"] = date_str
+            if cur in ("Applied / Pending", "Viewed") and is_newer_or_same:
+                ex["status"] = "In process"
+                changes += 1
+        elif status == "Viewed":
+            if cur == "Applied / Pending":
+                ex["status"] = "Viewed"
+                if is_newer_or_same:
+                    ex["last_update_date"] = date_str
+                changes += 1
+            elif cur == "Viewed" and is_newer_or_same:
+                ex["last_update_date"] = date_str
+        else:
+            if cur == "Applied / Pending" and is_newer_or_same:
+                ex["last_update_date"] = date_str
+
+        if role not in GENERIC_ROLES and ex.get("role_title", "") in GENERIC_ROLES:
+            ex["role_title"] = role
+
+    return changes
+
+
+def _build_in_process_queries(tracker: Dict[str, Dict]) -> List[str]:
+    """Builds targeted Gmail queries for companies currently 'In process' so custom-worded recruiter outcomes aren't missed."""
+    terms: List[str] = []
+    seen = set()
+    for entry in tracker.values():
+        if entry.get("status") != "In process":
+            continue
+        raw = (entry.get("company_name") or "").strip().replace('"', "")
+        base = re.sub(r"\s+", " ", _LEGAL_SUFFIX_RE.sub("", raw)).strip(" ,.-")
+        cand = base if len(base) >= 4 else raw
+        if len(cand) >= 4 and cand.lower() not in seen:
+            seen.add(cand.lower())
+            terms.append(f'"{cand}"')
+    if not terms:
+        return []
+    exclude = (
+        "-in:sent -from:(jobalerts-noreply@linkedin.com OR jobs-listings@linkedin.com OR jobs-noreply@linkedin.com "
+        "OR glassdoor.com OR joinrs.com OR getmanfred.com OR match.jobgether.com OR invitations@linkedin.com OR noreply@github.com)"
+    )
+    return [
+        f"newer_than:{LOOKBACK_DAYS}d ({' OR '.join(terms[i : i + 8])}) {exclude}"
+        for i in range(0, len(terms), 8)
+    ]
 
 
 def sync_inbox_to_tracker(service) -> Dict[str, Dict]:
@@ -476,8 +892,12 @@ def sync_inbox_to_tracker(service) -> Dict[str, Dict]:
     seen_msg_ids = set()
     fetched_new = 0
     cache_hits = 0
+    collected_events: List[Tuple[str, str, Dict]] = []
+    ignored_dates_by_company: Dict[str, set] = {}
 
-    for query in GMAIL_SYNC_QUERIES:
+    queries = list(GMAIL_SYNC_QUERIES) + _build_in_process_queries(tracker)
+
+    for query in queries:
         page_token = None
         for _ in range(2):
             req = service.users().messages().list(
@@ -527,6 +947,12 @@ def sync_inbox_to_tracker(service) -> Dict[str, Dict]:
                         _save_gmail_msg_cache(msg_cache)
                     time.sleep(0.08)
 
+                if is_gdpr_or_retention_email(subject, snippet, body):
+                    hint = normalize_company_key(_extract_email_company_hint(subject, sender))
+                    if hint and date_iso:
+                        ignored_dates_by_company.setdefault(hint, set()).add(date_iso[:10])
+                    continue
+
                 parsed = parse_application_email(subject, sender, snippet, body, date_iso)
                 if not parsed:
                     continue
@@ -535,27 +961,22 @@ def sync_inbox_to_tracker(service) -> Dict[str, Dict]:
                 if not key or key in pre_seeded or key in ignored_keys:
                     continue
 
-                key = resolve_tracker_key(tracker, key, parsed)
-                if key not in tracker:
-                    tracker[key] = parsed
-                else:
-                    existing = tracker[key]
-                    if parsed["date_applied"] < existing["date_applied"]:
-                        existing["date_applied"] = parsed["date_applied"]
-                    if parsed["last_update_date"] >= existing["last_update_date"]:
-                        existing["last_update_date"] = parsed["last_update_date"]
-                    if parsed["status"] == "Rejected" and (
-                        existing["status"] != "In process" or parsed["last_update_date"] >= existing["last_update_date"]
-                    ):
-                        existing["status"] = "Rejected"
-                    elif parsed["status"] == "Viewed" and not existing["status"].startswith(("Rejected", "In process")):
-                        existing["status"] = "Viewed"
-                    if parsed["role_title"] != GENERIC_ROLE:
-                        existing["role_title"] = parsed["role_title"]
+                collected_events.append((date_iso, key, parsed))
 
             page_token = results.get("nextPageToken")
             if not page_token:
                 break
+
+    # Apply events chronologically (oldest -> newest) so later updates never get shadowed by newest-first Gmail order
+    collected_events.sort(key=lambda item: item[0])
+    for _, key, parsed in collected_events:
+        apply_tracker_event(
+            tracker,
+            key,
+            parsed,
+            ignored_dates_by_company=ignored_dates_by_company,
+            allow_in_process=False,
+        )
 
     global _LOCAL_MSG_INDEX
     _save_gmail_msg_cache(msg_cache)
@@ -572,6 +993,9 @@ def sync_inbox_to_tracker(service) -> Dict[str, Dict]:
                 resolve_tracker_key,
                 set(pre_seeded.keys()),
                 ignored_keys,
+                apply_event_fn=apply_tracker_event,
+                is_gdpr_fn=is_gdpr_or_retention_email,
+                ignored_dates_by_company=ignored_dates_by_company,
             )
         except Exception as e:
             print(f"[AI Gmail] skipped due to error: {e}")
@@ -687,7 +1111,7 @@ def _extract_job_description(soup: BeautifulSoup, json_ld_items: list) -> str:
         if node:
             text = node.get_text(separator="\n", strip=True)
             if len(text) > 80:
-                return text[:4000]
+                return text[:6000]
     return ""
 
 
@@ -765,9 +1189,15 @@ def verify_job_posting_with_playwright(url: str, max_age_days: int = 7, page=Non
 # MODULE 4: DAILY MARKDOWN REPORT & DATA.JS GENERATOR
 # =====================================================================
 
-def generate_daily_report(tracker: Dict[str, Dict], verified_jobs: List[Dict]):
-    """Writes the daily Markdown report with both Tracker summary and Verified Jobs."""
+def generate_daily_report(
+    tracker: Dict[str, Dict],
+    verified_jobs: List[Dict],
+    local_jobs: Optional[List[Dict]] = None,
+):
+    """Writes the daily Markdown report with Verified Jobs, optional Local City offers, and Tracker summary."""
     today_str = datetime.date.today().isoformat()
+    eligible_jobs = [j for j in verified_jobs if not j.get("ai_ineligible")]
+    ineligible_count = len(verified_jobs) - len(eligible_jobs)
     lines = [
         f"# Daily Job Scout Report — {today_str}",
         "",
@@ -775,10 +1205,10 @@ def generate_daily_report(tracker: Dict[str, Dict], verified_jobs: List[Dict]):
         "",
     ]
 
-    if not verified_jobs:
+    if not eligible_jobs:
         lines.append("*No genuinely new, unapplied postings passed verification today.*")
     else:
-        for job in verified_jobs:
+        for job in eligible_jobs:
             is_fl = job.get("is_freelance", False)
             score_val = job.get("score_display") or (f"{job.get('match_score', 0.0):.1f}*" if is_fl else f"{job.get('match_score', 'N/A')}")
             cat_val = job.get("category", "Other")
@@ -797,6 +1227,27 @@ def generate_daily_report(tracker: Dict[str, Dict], verified_jobs: List[Dict]):
                 f"- **Fit Summary:** {job.get('fit_summary', 'Matches target stack and location criteria.')}",
                 "",
             ])
+
+    if ineligible_count:
+        lines.extend([
+            f"*({ineligible_count} AI-flagged ineligible offer(s) hidden from this list — toggle \"Hide AI-ineligible\" in `index.html` to inspect them.)*",
+            "",
+        ])
+
+    eligible_local = [j for j in (local_jobs or []) if not j.get("ai_ineligible")]
+    if eligible_local:
+        lines.extend([
+            "---",
+            "",
+            f"## 1b. Local City Opportunities ({len(eligible_local)})",
+            "",
+        ])
+        for job in eligible_local:
+            score_val = job.get("score_display") or f"{job.get('match_score', 'N/A')}"
+            lines.extend([
+                f"- **{job.get('company', '?')} — {job.get('title', '')}** ({job.get('language', 'EN')}) — ⭐ {score_val}/10 | {job.get('location', '')} | [{job.get('final_url') or job.get('url')}]({job.get('final_url') or job.get('url')})",
+            ])
+        lines.append("")
 
     lines.extend([
         "---",
@@ -945,5 +1396,5 @@ if __name__ == "__main__":
 
     print("[Step 5/5] Writing dashboard data and daily report...")
     write_data_js(current_tracker, verified, local_results, parttime_results)
-    generate_daily_report(current_tracker, verified_jobs=verified)
+    generate_daily_report(current_tracker, verified_jobs=verified, local_jobs=local_results)
     print(f"[Done] {len(verified)} verified offers. Open index.html to browse.")

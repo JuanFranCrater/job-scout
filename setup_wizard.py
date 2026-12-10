@@ -90,8 +90,6 @@ def _build_linkedin_queries(tier1: List[str], tier2: List[str], tier3: List[str]
 
     en_queries = _chunk_or(tier1) + _chunk_or(tier2) + _chunk_or(tier3)
     result: Dict[str, List[str]] = {"EN": en_queries or ['"Software Engineer"']}
-    if any(l.lower() in ("spanish", "español", "espanol", "es") for l in languages):
-        result["ES"] = _chunk_or(tier1[:4])
     return result
 
 
@@ -370,7 +368,9 @@ def main():
             ],
             "exclude_senior_generic_product": False,
             "include_all_tech_fields": False,
+            "allow_junior": False,
             "min_salary": min_salary,
+            "min_match_score": 3.0,
             "currency": currency,
         },
         "gmail": {
@@ -380,6 +380,7 @@ def main():
         "features": {
             "gmail_sync": enable_gmail,
             "ai_review": True,
+            "ai_gmail": False,
             "local_city_tab": enable_local,
             "parttime_tab": enable_parttime,
             "spain_boards": enable_spain,

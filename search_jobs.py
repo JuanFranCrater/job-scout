@@ -32,6 +32,7 @@ from config import (
     is_spain_profile,
     is_valid_location,
     load_profile,
+    location_matches_city,
 )
 from taxonomy import is_tech_profile
 from utils import age_days as _age_days
@@ -68,9 +69,10 @@ def _job(title, company, location, url, source, lang) -> Dict:
     }
 
 
-_JUNIOR_TITLE_TERMS = (
+_JUNIOR_TITLE_TERMS = (
     "junior", "jr", "trainee", "graduate", "entry level", "entry-level", "werkstudent", "working student",
-    "intern", "internship", "estagiário", "estagiaria", "estágio", "apprentice", "praktikant",
+    "intern", "internship", "beca", "becario", "becaria", "prácticas", "practicas", "practicante",
+    "estagiário", "estagiaria", "estágio", "estagio", "estagiario", "apprentice", "praktikant",
 )
 
 
@@ -242,6 +244,43 @@ def _search_tecnoempleo(page: Page, query: str, lang: str) -> List[Dict]:
     return jobs
 
 
+def _parse_manfred_card(a, slug: str) -> tuple[str, str, str]:
+    """Extracts clean (title, company, location) from a Manfred active-offer card."""
+    raw_text = re.sub(r"^\s*ver\s+oferta\s+", "", a.get_text(" ", strip=True), flags=re.I).strip()
+    heading = a.select_one("h1, h2, h3, h4")
+    if heading and heading.get_text(" ", strip=True):
+        title = heading.get_text(" ", strip=True)
+    else:
+        m_title = re.split(r"\b(?:Salario|Ubicaci[oó]n|remoto\s+100%|100%\s*remoto)\b", raw_text, maxsplit=1, flags=re.I)
+        title = (m_title[0] or "").strip(" ·-|") if m_title else ""
+    if not title or len(title) > 120:
+        title = slug.replace("-", " ")
+
+    company = ""
+    img = a.select_one("img[alt]")
+    if img:
+        alt = (img.get("alt") or "").strip()
+        if alt and alt.lower() not in ("logo", "company", "empresa", "manfred"):
+            company = re.sub(r"\s*logo\s*$", "", alt, flags=re.I).strip()
+
+    low = raw_text.lower()
+    m_city = re.search(
+        r"ubicaci[oó]n\s+([^\W\d_][\w\s\-/\.]{1,48}?)(?:\s+y\s+teletrabajo|\s+remoto|\s+salario|\s*[🕐☄️📈💥💪🤓💶]|$)",
+        raw_text,
+        re.I,
+    )
+    city_part = m_city.group(1).strip(" ,.-") if m_city else ""
+    if re.search(r"remoto\s*100\s*%|100\s*%\s*remoto|100\s*%\s*remote|full(?:y)?\s+remote", low):
+        loc = f"{city_part}, Spain (100% remote)" if city_part else "Spain (100% remote)"
+    elif city_part:
+        m_tele = re.search(r"teletrabajo\s+(\d+\s*%)", raw_text, re.I)
+        suffix = f" (hybrid {m_tele.group(1)})" if m_tele else ""
+        loc = f"{city_part}, Spain{suffix}"
+    else:
+        loc = f"{raw_text[:140]} (Spain)" if raw_text else "Spain"
+    return title, company, loc
+
+
 def _search_manfred(page: Page, lang: str = "ES") -> List[Dict]:
     jobs = []
     url = "https://www.getmanfred.com/ofertas-empleo?onlyActive=true"
@@ -257,7 +296,8 @@ def _search_manfred(page: Page, lang: str = "ES") -> List[Dict]:
             href = urllib.parse.urljoin("https://www.getmanfred.com", a.get("href") or "")
             slug = href.rstrip("/").split("/")[-1]
             if text and slug and not slug.isdigit():
-                jobs.append(_job(slug.replace("-", " "), "", re.sub(r"^\s*ver\s+oferta\s+", "", text, flags=re.I)[:160], href, "Manfred", lang))
+                title, company, loc = _parse_manfred_card(a, slug)
+                jobs.append(_job(title, company, loc, href, "Manfred", lang))
     except Exception as e:
         print(f"[Manfred]: {e}")
     return jobs
@@ -272,7 +312,55 @@ def _clean_html_desc(raw_desc: str) -> str:
     if not raw_desc:
         return ""
     first = BeautifulSoup(str(raw_desc), "html.parser").get_text(separator="\n", strip=True)
-    return BeautifulSoup(first, "html.parser").get_text(separator="\n", strip=True)[:4000]
+    return BeautifulSoup(first, "html.parser").get_text(separator="\n", strip=True)[:6000]
+
+
+_ATS_DISPLAY_NAMES = {
+    "feverup": "Fever",
+    "realtimeboardglobal": "Miro",
+    "elevenlabs": "ElevenLabs",
+    "infisical": "Infisical",
+    "grafanalabs": "Grafana Labs",
+    "scaleai": "Scale AI",
+    "stabilityai": "Stability AI",
+    "shieldai": "Shield AI",
+    "epicgames": "Epic Games",
+    "riotgames": "Riot Games",
+    "cockroachlabs": "Cockroach Labs",
+    "revenuecat": "RevenueCat",
+    "openrouter": "OpenRouter",
+    "posthog": "PostHog",
+    "motherduck": "MotherDuck",
+    "triggerdev": "Trigger.dev",
+    "wundergraph": "WunderGraph",
+    "launchdarkly": "LaunchDarkly",
+    "newrelic": "New Relic",
+    "pagerduty": "PagerDuty",
+    "planetscale": "PlanetScale",
+    "smartsheet": "Smartsheet",
+    "squarespace": "Squarespace",
+    "thoughtworks": "Thoughtworks",
+    "tripadvisor": "Tripadvisor",
+    "typeform": "Typeform",
+    "workos": "WorkOS",
+    "1password": "1Password",
+    "clickhouse": "ClickHouse",
+    "litellm": "LiteLLM",
+    "quicknode": "QuickNode",
+    "relevanceai": "Relevance AI",
+    "runpod": "RunPod",
+    "blablacar": "BlaBlaCar",
+    "jobandtalent": "Jobandtalent",
+}
+
+
+def _ats_company_name(slug: str, api_name: str = "") -> str:
+    mapped = _ATS_DISPLAY_NAMES.get((slug or "").strip().lower())
+    if mapped:
+        return mapped
+    if api_name and api_name.strip():
+        return api_name.strip()
+    return (slug or "").replace("-", " ").title()
 
 
 def search_ats_boards(max_age_days: int = 21) -> List[Dict]:
@@ -305,12 +393,15 @@ def search_ats_boards(max_age_days: int = 21) -> List[Dict]:
             if r.status_code != 200:
                 return found_company
             data = r.json()
+            api_comp_name = ""
             if ats == "greenhouse":
                 items = [
                     (j["title"], j.get("location", {}).get("name", ""), j["absolute_url"],
                      j.get("updated_at") or j.get("first_published", ""), j.get("content", ""))
                     for j in data.get("jobs", [])
                 ]
+                if data.get("jobs"):
+                    api_comp_name = (data["jobs"][0].get("company_name") or "").strip()
             elif ats == "ashby":
                 items = [
                     (j["title"], f'{j.get("location", "")} {"100% remote" if j.get("isRemote") else ""}'.strip(),
@@ -318,9 +409,10 @@ def search_ats_boards(max_age_days: int = 21) -> List[Dict]:
                     for j in data.get("jobs", [])
                 ]
             elif ats == "workable":
+                api_comp_name = (data.get("name") or "").strip()
                 items = [
                     (j["title"], f'{j.get("city", "")}, {j.get("country", "")} {"100% remote" if j.get("telecommuting") else ""}'.strip(", "),
-                     j.get("url", ""), j.get("published_on", ""), j.get("description", ""))
+                     j["url"], j.get("published_on", ""), j.get("description", ""))
                     for j in data.get("jobs", [])
                 ]
             else:
@@ -331,6 +423,7 @@ def search_ats_boards(max_age_days: int = 21) -> List[Dict]:
                      j.get("descriptionPlain") or j.get("description", ""))
                     for j in data
                 ]
+            comp_display = _ats_company_name(c, api_comp_name)
             for title, loc, url, posted, raw_desc in items:
                 age = _age_days(posted) if posted else None
                 if age is None or age > max_age_days or not is_relevant_title(title):
@@ -339,7 +432,7 @@ def search_ats_boards(max_age_days: int = 21) -> List[Dict]:
                     continue
                 desc_clean = _clean_html_desc(raw_desc)
                 if is_valid_location(loc, desc_clean, profile):
-                    job = _job(title, c.title(), loc, url, ats.title(), "EN")
+                    job = _job(title, comp_display, loc, url, ats.title(), "EN")
                     job["date_hint"] = posted[:10]
                     if desc_clean:
                         job["description"] = desc_clean
@@ -752,7 +845,12 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
                     if not url or url in ticjob_seen:
                         continue
                     ticjob_seen.add(url)
-                    title = a.get_text(strip=True)
+                    title = re.sub(
+                        r"\s*(?:100%\s*remoto|h[íi]brido|presencial|remoto)\s*$",
+                        "",
+                        a.get_text(" ", strip=True),
+                        flags=re.I,
+                    ).strip()
                     if not is_relevant_title(title):
                         continue
                     text = " ".join(card.get_text(" ", strip=True).split())
@@ -764,7 +862,7 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
                     text_low = text.lower()
                     if "100% remoto" in text_low or "full remote" in text_low or "teletrabajo (100%)" in text_low or "remoto" in text_low:
                         loc_str = "Spain (100% remote)"
-                    elif city and city.lower() in text_low:
+                    elif city and location_matches_city(text, profile):
                         loc_str = f"{city}, Spain"
                     else:
                         continue

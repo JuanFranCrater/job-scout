@@ -43,11 +43,12 @@ AI_CACHE_FILE = ROOT / "ai_cache.json"
 AI_USAGE_FILE = ROOT / "ai_usage.json"
 
 # Strict free-tier-only model whitelist (Google AI Studio free tier)
+# Ordered so transient 5xx/timeout falls back across healthy free-tier models.
 FREE_TIER_MODELS = (
     "gemini-flash-lite-latest",
     "gemini-3.5-flash-lite",
-    "gemini-3.1-flash-lite",
     "gemini-flash-latest",
+    "gemini-3.1-flash-lite",
     "gemini-3.5-flash",
 )
 DEFAULT_MODEL = "gemini-flash-lite-latest"
@@ -60,6 +61,8 @@ EMAIL_BATCH_SIZE = 15
 
 _LAST_CALL_TS = 0.0
 _HALTED_REASON: Optional[str] = None
+_ACTIVE_MODEL: Optional[str] = None
+_CONSECUTIVE_5XX_BATCHES = 0
 
 
 def _load_env_file():
@@ -171,8 +174,12 @@ def _index_by_id(result: list) -> Dict[int, Dict]:
 
 def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]:
     """Calls Gemini Free Tier REST API expecting JSON. Immediately halts on any quota/billing error."""
-    global _LAST_CALL_TS, _HALTED_REASON
+    global _LAST_CALL_TS, _HALTED_REASON, _ACTIVE_MODEL, _CONSECUTIVE_5XX_BATCHES
     if _HALTED_REASON:
+        return None
+    if _CONSECUTIVE_5XX_BATCHES >= 2:
+        _HALTED_REASON = "Gemini API returning repeated 5xx/timeout errors (temporary pause for this run)"
+        print(f"[AI] {_HALTED_REASON}; skipping remaining batches to preserve daily free budget.")
         return None
 
     usage = _load_usage()
@@ -196,7 +203,8 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
     if _LAST_CALL_TS > 0 and elapsed < MIN_SECONDS_BETWEEN_CALLS:
         time.sleep(MIN_SECONDS_BETWEEN_CALLS - elapsed)
 
-    models_to_try = [model] + [m for m in FREE_TIER_MODELS if m != model]
+    preferred = _ACTIVE_MODEL if _ACTIVE_MODEL in FREE_TIER_MODELS else model
+    models_to_try = [preferred] + [m for m in FREE_TIER_MODELS if m != preferred]
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {
@@ -205,6 +213,7 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
         },
     }
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    transient_failures = 0
 
     for try_model in models_to_try:
         # Count (and persist) BEFORE sending, so a crash or timeout can never undercount
@@ -216,6 +225,15 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
         try:
             _LAST_CALL_TS = time.time()
             r = requests.post(url, headers=headers, json=payload, timeout=45)
+        except requests.Timeout as e:
+            transient_failures += 1
+            if transient_failures >= 3 or usage["requests"] >= MAX_DAILY_REQUESTS:
+                _CONSECUTIVE_5XX_BATCHES += 1
+                print(f"[AI] Network error ({type(e).__name__}) on {try_model}. Skipping batch.")
+                return None
+            print(f"[AI] {try_model} timed out ({type(e).__name__}); trying next free-tier model...")
+            time.sleep(3.0)
+            continue
         except requests.RequestException as e:
             print(f"[AI] Network error ({type(e).__name__}). Skipping batch.")
             return None
@@ -231,6 +249,16 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
                 _halt(f"API key rejected or request/permission error (HTTP {r.status_code})")
             return None
 
+        if r.status_code in (500, 502, 503, 504):
+            transient_failures += 1
+            if transient_failures >= 3 or usage["requests"] >= MAX_DAILY_REQUESTS:
+                _CONSECUTIVE_5XX_BATCHES += 1
+                print(f"[AI] Unexpected HTTP {r.status_code} on {try_model}. Skipping batch.")
+                return None
+            print(f"[AI] {try_model} returned HTTP {r.status_code} (transient); trying next free-tier model...")
+            time.sleep(3.0)
+            continue
+
         if r.status_code != 200:
             print(f"[AI] Unexpected HTTP {r.status_code}. Skipping batch.")
             return None
@@ -239,7 +267,10 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
             data = r.json()
             text = data["candidates"][0]["content"]["parts"][0]["text"]
             text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
-            return json.loads(text)
+            parsed = json.loads(text)
+            _ACTIVE_MODEL = try_model
+            _CONSECUTIVE_5XX_BATCHES = 0
+            return parsed
         except (ValueError, KeyError, IndexError, TypeError) as e:
             print(f"[AI] JSON parse error ({type(e).__name__}). Skipping batch.")
             return None
@@ -347,6 +378,16 @@ def build_job_review_prompt(items_payload: List[Dict], profile: Optional[Dict] =
     )
 
 
+def _smart_desc_excerpt(desc: str, max_chars: int = 2000) -> str:
+    """Keeps both the opening summary and the closing requirements/languages/location/salary block."""
+    text = (desc or "").strip()
+    if len(text) <= max_chars:
+        return text
+    head = int(max_chars * 0.55)
+    tail = max_chars - head - 7
+    return f"{text[:head]}\n[...]\n{text[-tail:]}"
+
+
 def review_jobs_with_ai(jobs: List[Dict], max_batches: int = 8) -> int:
     """Enriches verified jobs with free-tier Gemini AI checks (location eligibility, language, freelance, fit)."""
     profile = load_profile()
@@ -400,12 +441,12 @@ def review_jobs_with_ai(jobs: List[Dict], max_batches: int = 8) -> int:
                 "title": j.get("title", ""),
                 "location": j.get("location", ""),
                 "source": j.get("source", ""),
-                "description": (j.get("description") or "")[:1600],
+                "description": _smart_desc_excerpt(j.get("description") or "", max_chars=2000),
             })
 
         prompt = build_job_review_prompt(items_payload, profile)
-
-        print(f"[AI Review] Reviewing job batch {b_idx + 1}/{min(budget, (len(uncached) + JOB_BATCH_SIZE - 1) // JOB_BATCH_SIZE)} ({len(batch)} jobs, model={model})...")
+        disp_model = _ACTIVE_MODEL if _ACTIVE_MODEL in FREE_TIER_MODELS else model
+        print(f"[AI Review] Reviewing job batch {b_idx + 1}/{min(budget, (len(uncached) + JOB_BATCH_SIZE - 1) // JOB_BATCH_SIZE)} ({len(batch)} jobs, model={disp_model})...")
         result = _call_gemini_json(prompt, api_key, model)
         if not isinstance(result, list):
             continue
@@ -451,6 +492,9 @@ def review_gmail_messages_with_ai(
     ignored_keys: set,
     max_batches: int = 3,
     recent_days: int = 30,
+    apply_event_fn=None,
+    is_gdpr_fn=None,
+    ignored_dates_by_company: Optional[Dict[str, set]] = None,
 ) -> int:
     """Classifies recent uncached Gmail messages using free-tier Gemini."""
     profile = load_profile()
@@ -459,9 +503,29 @@ def review_gmail_messages_with_ai(
     today_iso = datetime.date.today().isoformat()
     cutoff_ts = time.time() - recent_days * 86400
 
+    ignored_dates: Dict[str, set] = {k: set(v) for k, v in (ignored_dates_by_company or {}).items()}
+
+    def _is_gdpr(m: Dict) -> bool:
+        if is_gdpr_fn is None:
+            return False
+        return bool(is_gdpr_fn(m.get("subject", ""), m.get("snippet", ""), m.get("body", "")))
+
     candidates: List[Tuple[str, Dict]] = []
     for mid, m in msg_cache.items():
         if not isinstance(m, dict) or m.get("ts", 0) < cutoff_ts:
+            continue
+        if _is_gdpr(m):
+            continue
+        subj_low = (m.get("subject") or "").lower()
+        sender_low = (m.get("sender") or "").lower()
+        if (
+            subj_low.startswith("new jobs similar to")
+            or "nuevas vacantes encajan" in subj_low
+            or "nueva vacante encaja" in subj_low
+            or any(
+                s in sender_low for s in ("jobalerts-noreply@linkedin.com", "jobs-listings@linkedin.com", "glassdoor.com", "joinrs.com")
+            )
+        ):
             continue
         if mid not in cache["emails"]:
             candidates.append((mid, m))
@@ -494,7 +558,7 @@ def review_gmail_messages_with_ai(
                 '- "company_name": real hiring company name (empty string if not a job application email)\n'
                 '- "role_title": job title if mentioned, else "Target Role"\n'
                 '- "status": one of:\n'
-                '    "Ignore" (newsletters, job alerts/recommendations, receipts, promos, unrelated emails)\n'
+                '    "Ignore" (newsletters, job alerts/recommendations, receipts, promos, GDPR/data-retention/talent-pool consent notices, unrelated emails)\n'
                 '    "Applied / Pending" (application received/confirmation)\n'
                 '    "Viewed" (application/CV viewed by recruiter)\n'
                 '    "In process" (interview invite, technical test, recruiter scheduling a call)\n'
@@ -525,18 +589,25 @@ def review_gmail_messages_with_ai(
         [(mid, v) for mid, v in cache["emails"].items() if mid in msg_cache],
         key=lambda x: x[1].get("date", ""),
     )
+
+    in_process_dates: Dict[str, str] = {}
+    events: List[Tuple[str, Dict]] = []
     for mid, v in ordered:
-        status = v.get("status", "Ignore")
-        if status not in _VALID_EMAIL_STATUSES or status == "Ignore":
-            continue
+        m = msg_cache[mid]
+        date_str = v.get("date") or (m.get("date_iso") or "")[:10]
         comp = (v.get("company_name") or "").strip()
-        if not comp:
+        key = normalize_company_key_fn(comp) if comp else ""
+        status = v.get("status", "Ignore")
+
+        if _is_gdpr(m) or status == "Ignore":
+            if key and date_str:
+                ignored_dates.setdefault(key, set()).add(date_str)
             continue
-        key = normalize_company_key_fn(comp)
+        if status not in _VALID_EMAIL_STATUSES or not comp:
+            continue
         if not key or key in pre_seeded_keys or key in ignored_keys:
             continue
 
-        date_str = v.get("date") or (msg_cache[mid].get("date_iso") or "")[:10]
         role = (v.get("role_title") or "Target Role").strip() or "Target Role"
         parsed = {
             "company_name": comp,
@@ -545,9 +616,30 @@ def review_gmail_messages_with_ai(
             "last_update_date": date_str,
             "source_portal": "AI Gmail Sync",
             "status": status,
-            "language": "ES" if any(w in (msg_cache[mid].get("subject", "") + " " + msg_cache[mid].get("snippet", "")).lower() for w in ("candidatura", "solicitud", "proceso", "gracias por")) else "EN",
+            "language": "ES" if any(w in (m.get("subject", "") + " " + m.get("snippet", "")).lower() for w in ("candidatura", "solicitud", "proceso", "gracias por")) else "EN",
         }
+        if status == "In process" and date_str:
+            tkey = resolve_tracker_key_fn(tracker, key, parsed)
+            if date_str > in_process_dates.get(tkey, ""):
+                in_process_dates[tkey] = date_str
+        events.append((key, parsed))
+
+    for key, parsed in events:
+        if apply_event_fn is not None:
+            updates += apply_event_fn(
+                tracker,
+                key,
+                parsed,
+                in_process_dates=in_process_dates,
+                ignored_dates_by_company=ignored_dates,
+                allow_in_process=True,
+            )
+            continue
+
         tkey = resolve_tracker_key_fn(tracker, key, parsed)
+        date_str = parsed["last_update_date"]
+        status = parsed["status"]
+        role = parsed["role_title"]
         if tkey not in tracker:
             tracker[tkey] = parsed
             updates += 1
@@ -555,20 +647,26 @@ def review_gmail_messages_with_ai(
             ex = tracker[tkey]
             if date_str and date_str < ex.get("date_applied", "9999"):
                 ex["date_applied"] = date_str
-            is_newer_or_same = date_str >= ex.get("last_update_date", "")
-            if is_newer_or_same:
-                ex["last_update_date"] = date_str
             cur = ex.get("status", "")
-            if status in ("Rejected", "Rejected*") and is_newer_or_same and cur != "Rejected*":
-                ex["status"] = status
-                updates += 1
+            cur_upd = ex.get("last_update_date", "")
+            is_newer_or_same = date_str >= cur_upd
+            if status in ("Rejected", "Rejected*") and cur != "Rejected*" and date_str >= ex.get("date_applied", ""):
+                if cur != "In process" or is_newer_or_same or cur_upd in ignored_dates.get(key, set()):
+                    ex["status"] = status
+                    ex["last_update_date"] = date_str if (cur_upd in ignored_dates.get(key, set()) and date_str < cur_upd) else max(cur_upd, date_str)
+                    updates += 1
             elif status == "In process" and cur in ("Applied / Pending", "Viewed") and is_newer_or_same:
                 ex["status"] = "In process"
+                ex["last_update_date"] = date_str
                 updates += 1
             elif status == "Viewed" and cur == "Applied / Pending":
                 ex["status"] = "Viewed"
+                if is_newer_or_same:
+                    ex["last_update_date"] = date_str
                 updates += 1
-            if role != "Target Role" and ex.get("role_title") == "Target Role":
+            elif status == "Applied / Pending" and cur == "Applied / Pending" and is_newer_or_same:
+                ex["last_update_date"] = date_str
+            if role != "Target Role" and ex.get("role_title") in ("Target Role", ""):
                 ex["role_title"] = role
 
     if newly_classified or updates:
@@ -583,7 +681,9 @@ if __name__ == "__main__":
         PRE_SEEDED_COMPANIES,
         TRACKER_FILE,
         _load_gmail_msg_cache,
+        apply_tracker_event,
         generate_daily_report,
+        is_gdpr_or_retention_email,
         normalize_company_key,
         resolve_tracker_key,
     )
@@ -601,6 +701,8 @@ if __name__ == "__main__":
             review_gmail_messages_with_ai(
                 msg_cache, tracker, normalize_company_key, resolve_tracker_key,
                 set(PRE_SEEDED_COMPANIES.keys()), IGNORED_COMPANY_KEYS,
+                apply_event_fn=apply_tracker_event,
+                is_gdpr_fn=is_gdpr_or_retention_email,
             )
             atomic_write_json(TRACKER_FILE, tracker, backup=True, indent=2, ensure_ascii=False)
     else:

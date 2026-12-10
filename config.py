@@ -149,6 +149,43 @@ def get_blocked_towns(profile: Optional[Dict] = None) -> List[str]:
     return [str(t).strip().lower() for t in (loc.get("blocked_nearby_towns") or []) if str(t).strip()]
 
 
+_REGION_QUALIFIER_RE = re.compile(
+    r"\b(?:"
+    r"valencian\s+community|comunidad\s+valenciana|comunitat\s+valenciana|"
+    r"community\s+of\s+madrid|comunidad\s+de\s+madrid|"
+    r"greater\s+[\w\s\-]{2,30}?\s+(?:metropolitan\s+)?area|"
+    r"[aá]rea\s+metropolitana\s+de\s+[\w\s\-]{2,30}|"
+    r"provin(?:ce|cia)\s+(?:of|de)\s+[\w\s\-]{2,30}|"
+    r"regi[oó]n\s+(?:of|de)\s+[\w\s\-]{2,30}"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def strip_region_qualifiers(location_text: str) -> str:
+    """Removes administrative region/metro phrases (e.g. 'Valencian Community', 'Community of Madrid')
+    so towns in the same province/region don't falsely match the capital city name."""
+    cleaned = _REGION_QUALIFIER_RE.sub(" ", location_text or "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def location_matches_city(location_text: str, profile: Optional[Dict] = None) -> bool:
+    """True when `location_text` names one of the user's target cities/aliases (whole-word,
+    after stripping region/metro qualifiers) and does not name any blocked nearby town."""
+    p = profile or load_profile()
+    loc_raw = (location_text or "").strip()
+    if not loc_raw:
+        return False
+    blocked = get_blocked_towns(p)
+    if blocked and any(word_in(town, loc_raw) for town in blocked):
+        return False
+    city_terms = get_city_terms(p)
+    if not city_terms:
+        return False
+    cleaned = strip_region_qualifiers(loc_raw)
+    return any(word_in(term, cleaned) for term in city_terms)
+
+
 def build_remote_region_regex(profile: Optional[Dict] = None) -> re.Pattern:
     """Builds a case-insensitive regex matching ONLY geographic remote regions, country, or worldwide.
     Never matches the generic word 'remote' alone (which would let US-only remote roles pass for EU users)."""
@@ -188,7 +225,11 @@ def build_remote_region_regex(profile: Optional[Dict] = None) -> re.Pattern:
         if not tl or tl in seen or tl in ("remote", "remoto", "teletrabajo"):
             continue
         seen.add(tl)
-        patterns.append(rf"(?<!\w){re.escape(tl)}(?!\w)")
+        if tl == "anywhere":
+            # Avoid matching "Anywhere in France" or "Anywhere in the US" as global remote
+            patterns.append(r"(?<!\w)anywhere(?!\w)(?!\s+in\s+(?!the\s+world\b))")
+        else:
+            patterns.append(rf"(?<!\w){re.escape(tl)}(?!\w)")
     if not patterns:
         return re.compile(r".*", re.IGNORECASE)
     return re.compile("|".join(patterns), re.IGNORECASE)
@@ -245,11 +286,11 @@ def is_valid_location(location_text: str, description_text: str = "", profile: O
 
     city_terms = get_city_terms(p)
     if city_only and city_terms:
-        return any(word_in(term, loc_low) for term in city_terms)
+        return location_matches_city(loc_raw, p)
 
     country = ((p.get("location") or {}).get("country") or "").strip().lower()
     if country:
-        return word_in(country, loc_low) or any(word_in(term, loc_low) for term in city_terms)
+        return word_in(country, loc_low) or location_matches_city(loc_raw, p)
     return True
 
 

@@ -15,6 +15,7 @@ TAG_RULES = [
     ("iOS", r"\bios\b|\bswift\b|swiftui"),
     ("Cross-platform", r"flutter|react native|kotlin multiplatform|multiplatform|\bkmp\b|xamarin|\.net maui|ionic|cross[- ]platform|\bmobile (engineer|developer|desarrollador|tech lead|platform)|desarrollador(a)? (mobile|m[oó]vil)|ingeniero (mobile|m[oó]vil)"),
     ("AI", r"\bai\b|\bia\b|\bllm\b|genai|machine learning|\bml\b|prompt engineer|inteligencia artificial"),
+    ("Frontend", r"front[- ]?end|\bweb\s+(?:developer|engineer|dev)\b|\bui\s+(?:engineer|developer)\b|\breact(?:\.?js)?\b(?!\s+native)|\bnext\.?js\b|\bvue(?:\.?js)?\b|\bangular\b|\bsvelte\b|\btypescript\b"),
     ("Backend", r"backend|back-end|back end|server[- ]side|\bapi (engineer|developer)|java developer|java engineer|kotlin backend|python (developer|engineer)|\.net (developer|engineer)|node\.?js|golang|\bgo (developer|engineer)|desarrollador(a)? java|desarrollador(a)? python"),
     ("Full-stack", r"full[- ]?stack"),
     ("QA", r"\bqa\b|automation engineer|\bsdet\b|quality assurance|test automation|automation tester|tester|calidad"),
@@ -25,17 +26,31 @@ TAG_RULES = [
 ]
 _TAG_RES = [(tag, re.compile(rx, re.IGNORECASE)) for tag, rx in TAG_RULES]
 
-_TECH_CATEGORIES = (
-    "android", "ios", "cross-platform", "ai", "backend", "frontend", "full-stack", "qa",
-    "devops", "data", "gamedev", "mobile", "software", "engineering",
-)
+_TECH_CATEGORIES = {
+    "android", "ios", "crossplatform", "ai", "ml", "machinelearning", "backend", "frontend",
+    "fullstack", "web", "webdev", "webdevelopment", "qa", "devops", "sre", "cloud", "data",
+    "datascience", "dataengineering", "gamedev", "mobile", "software", "softwareengineer",
+    "softwareengineering", "engineering", "developer", "security", "cybersecurity", "embedded",
+    "platform", "it", "tech",
+}
+_TECH_SKILL_HINTS = {
+    "python", "javascript", "typescript", "java", "kotlin", "swift", "react", "next.js",
+    "vue", "angular", "node.js", "golang", "go", "rust", "c++", "c#", ".net", "php",
+    "ruby", "docker", "kubernetes", "aws", "gcp", "azure", "postgresql", "mysql", "mongodb",
+    "graphql", "django", "fastapi", "spring", "flutter", "terraform", "sql",
+}
 
 
 def is_tech_profile(profile: Dict) -> bool:
     """True when the candidate targets software/IT work (gates IT-only boards and tech tags)."""
     targ = (profile or {}).get("targeting") or {}
-    prim = (targ.get("primary_category") or "").strip().lower()
-    return prim in _TECH_CATEGORIES or bool(targ.get("include_all_tech_fields", False))
+    if targ.get("include_all_tech_fields", False):
+        return True
+    prim = re.sub(r"[\s\-_/]+", "", (targ.get("primary_category") or "").strip().lower())
+    if prim in _TECH_CATEGORIES:
+        return True
+    skills = {str(s).strip().lower() for s in (targ.get("core_skills") or []) if s}
+    return len(skills & _TECH_SKILL_HINTS) >= 2
 
 
 BUSINESS_TAG_RULES = [
@@ -75,10 +90,12 @@ def classify_tags(title: str, description: str = "", tech: bool = True) -> List[
         tags = [t for t in tags if t != "Android"]
         if "Backend" not in tags:
             tags.append("Backend")
-    # 'Developer'/'Engineer' + Python/Java etc. without other signal -> still Backend
+    # Fallback on description intro only for explicit platform/domain roles (avoid false 'AI' tags from company blurbs)
     if not tags and description:
         head = description[:600]
-        tags = [tag for tag, rx in _TAG_RES if tag in ("Android", "iOS", "Cross-platform", "AI") and rx.search(head)][:2]
+        tags = [tag for tag, rx in _TAG_RES if tag in ("Android", "iOS", "Cross-platform") and rx.search(head)][:2]
+        if not tags and re.search(r"\b(?:ai|llm|genai|machine learning)\s+(?:engineer|developer|architect|scientist)\b", head, re.I):
+            tags = ["AI"]
     return tags
 
 

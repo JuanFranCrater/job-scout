@@ -34,11 +34,12 @@ from config import (
     get_target_cities,
     is_spain_profile,
     load_profile,
+    location_matches_city,
 )
 import search_jobs
 from search_jobs import is_relevant_title
 from utils import age_days as utils_age_days
-from utils import atomic_write_text, dedup_company_title, guess_language, load_json_safe, ticjob_company
+from utils import atomic_write_text, dedup_company_title, guess_language, load_json_safe, normalize_url, ticjob_company
 
 COMPANIES_FILE = ROOT / "local_companies.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept-Language": "en-US,en;q=0.9,es;q=0.8"}
@@ -52,7 +53,7 @@ LINKEDIN_QUERIES = [
     '"data engineer" OR "data scientist" OR "machine learning" OR "AI engineer"',
     '"tech lead" OR "architect" OR "product owner" OR "product manager" OR "scrum master"',
 ]
-MAX_PAGES_PER_QUERY = 4
+MAX_PAGES_PER_QUERY = 2
 MAX_AGE_LINKEDIN = "r604800"  # last 7 days
 MAX_AGE_DAYS_ATS = 14
 
@@ -66,8 +67,8 @@ IT_TITLE_RE = re.compile(
     re.IGNORECASE,
 )
 TITLE_REJECT_RE = re.compile(
-    r"\b(intern|internship|pr[aá]cticas|becari[oa]|practicum)\b|marketing manager|sales manager|"
-    r"ventas|comercial|recepcionista|camarero|dependiente|conductor|rater\b",
+    r"\b(intern|internship|pr[aá]cticas|becari[oa]|beca|practicum)\b|business\s+develop|sales\s+develop|"
+    r"marketing manager|sales manager|ventas|comercial|recepcionista|camarero|dependiente|conductor|rater\b",
     re.IGNORECASE,
 )
 
@@ -91,20 +92,19 @@ _MAJOR_OTHER_CITIES = (
 
 
 def _in_local_city(location: str, profile: Dict, title: str = "") -> bool:
-    loc = (location or "").lower()
     city_terms = get_city_terms(profile)
     if not city_terms:
         return False
-    if not any(t in loc for t in city_terms):
-        return False
-    blocked = get_blocked_towns(profile)
-    if any(b in loc for b in blocked):
+    if not location_matches_city(location, profile):
         return False
 
     # Reject postings whose title explicitly relocates to another country or a non-target city
     # (e.g. LinkedIn geo-tagging a "Greece" or "Vitoria" role under the recruiter's city).
     if title:
         tl = title.lower()
+        blocked = get_blocked_towns(profile)
+        if blocked and any(re.search(rf"(?<!\w){re.escape(b)}(?!\w)", tl) for b in blocked):
+            return False
         my_country = ((profile.get("location") or {}).get("country") or "").strip().lower()
         for fc in _FOREIGN_COUNTRIES:
             if fc == my_country or any(fc in t for t in city_terms):
@@ -304,7 +304,12 @@ def search_ticjob_local(profile: Dict, log=print) -> List[Dict]:
             text = " ".join(c.get_text(" ", strip=True).split())
             if not _in_local_city(text, profile):
                 continue
-            title = a.get_text(strip=True)
+            title = re.sub(
+                r"\s*(?:100%\s*remoto|h[íi]brido|presencial|remoto)\s*$",
+                "",
+                a.get_text(" ", strip=True),
+                flags=re.I,
+            ).strip()
             if not _is_local_relevant_title(title, profile):
                 continue
             company = ticjob_company(c)
@@ -360,7 +365,18 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
                     found.append(_job(j["title"], slug.title(), primary_loc, j["jobUrl"], "Ashby", "EN",
                                       j.get("publishedAt", ""), (j.get("descriptionPlain") or "")[:4000]))
         elif ats == "smartrecruiters":
+            import unicodedata
+            cc = ((profile.get("location") or {}).get("country_code") or "").strip().lower()
+            seen_sr_ids = set()
+            city_queries = []
             for target_city in get_target_cities(profile) or [city]:
+                city_queries.append(target_city)
+                ascii_city = "".join(
+                    ch for ch in unicodedata.normalize("NFKD", target_city) if not unicodedata.combining(ch)
+                )
+                if ascii_city and ascii_city not in city_queries:
+                    city_queries.append(ascii_city)
+            for target_city in city_queries:
                 r = requests.get(
                     f"https://api.smartrecruiters.com/v1/companies/{slug}/postings?limit=100&city={urllib.parse.quote(target_city)}",
                     timeout=20,
@@ -368,7 +384,14 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
                 if r.status_code != 200:
                     continue
                 for j in r.json().get("content", []):
+                    jid = j.get("id")
+                    if jid in seen_sr_ids:
+                        continue
+                    seen_sr_ids.add(jid)
                     lo = j.get("location") or {}
+                    lo_country = (lo.get("country") or "").strip().lower()
+                    if cc and lo_country and lo_country != cc:
+                        continue
                     loc = f"{lo.get('city', '')}, {lo.get('country', '')}"
                     if _in_local_city(loc, profile, j.get("name", "")) and _is_local_relevant_title(j.get("name", ""), profile) and (_age_days(j.get("releasedDate", "")) or 0) <= MAX_AGE_DAYS_ATS:
                         comp = (j.get("company") or {}).get("name") or slug
@@ -439,9 +462,10 @@ def search_local(log=print) -> List[Dict]:
 
 
 def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=print) -> List[Dict]:
-    from job_scout import live_gmail_company_check
+    from job_scout import fetch_linkedin_job_meta, live_gmail_company_check
     from taxonomy import annotate, is_tech_profile
     from verify_jobs import (
+        _load_seen_urls,
         _salary,
         already_in_tracker,
         classify_job_category,
@@ -453,19 +477,26 @@ def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=
     profile = load_profile()
     allow_freelance = bool((profile.get("work_model") or {}).get("allow_freelance", False))
     min_score = get_min_match_score(profile)
+    seen_cache = _load_seen_urls()
+    seen_by_nurl = {normalize_url(u): v for u, v in seen_cache.items() if isinstance(v, dict)}
     verified: List[Dict] = []
     seen_pairs = set()
     stats = {"dup": 0, "tracker": 0, "gmail": 0, "ok": 0}
     gmail_cache: Dict[str, bool] = {}
 
     for job in jobs:
+        if not job.get("description"):
+            cached = seen_cache.get(job["url"]) or seen_by_nurl.get(normalize_url(job["url"]))
+            if cached and cached.get("description"):
+                job["description"] = cached["description"]
         if not job.get("description") and job["source"] == "LinkedIn":
-            det = _linkedin_details(job["url"])
+            m_li = re.search(r"-(\d+)$|/view/(?:[^/?]*-)?(\d+)", job["url"].rstrip("/"))
+            jid = (m_li.group(1) or m_li.group(2)) if m_li else None
+            det = (fetch_linkedin_job_meta(jid) if jid else None) or _linkedin_details(job["url"])
             if det.get("description"):
                 job["description"] = det["description"]
             if det.get("company") and not job["company"]:
                 job["company"] = det["company"]
-            time.sleep(0.6)
         company = job["company"]
         pair = (company.lower(), job["title"].lower())
         if pair in seen_pairs:
