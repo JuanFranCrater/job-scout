@@ -21,6 +21,7 @@ from config import (
 from job_scout import (
     LOOKBACK_DAYS,
     fetch_linkedin_job_meta,
+    get_verified_page_meta,
     live_gmail_company_check,
     verify_job_posting_with_playwright,
 )
@@ -190,13 +191,19 @@ def detect_countries(job: Dict) -> List[Dict[str, str]]:
             seen_codes.add(code)
             found.append({"code": code, "name": name, "flag": flag})
 
+    loc_title = f"{job.get('location', '')} {job.get('title', '')}"
     primary_text = f"{job.get('title', '')} {job.get('location', '')} {job.get('url', '')} {job.get('final_url', '')}"
     for code, name, flag, pat in COUNTRY_RULES:
         if re.search(pat, primary_text, re.IGNORECASE):
             _add(code, name, flag)
+    if re.search(r"\b(?:europe|europa|european union|eu|emea|cet|cest)\b", loc_title, re.IGNORECASE):
+        _add("EU", "Europe", "🇪🇺")
+
+    if not found and re.search(r"\b(?:worldwide|global|anywhere(?:\s+in\s+the\s+world)?)\b", loc_title, re.IGNORECASE):
+        _add("WORLD", "Worldwide", "🌍")
 
     desc_raw = job.get("description") or ""
-    if len(found) < 4:
+    if not found:
         for m in re.finditer(
             r"(?:headquartered|headquarters|based|hq|offices?|sede|ubicad[oa]s?|con sede)\s+(?:is\s+)?(?:in|en)\s+([^.\n;]{0,60})",
             desc_raw,
@@ -212,13 +219,6 @@ def detect_countries(job: Dict) -> List[Dict[str, str]]:
                 _add(code, name, flag)
                 if len(found) >= 3:
                     break
-
-    if not found:
-        loc_blob = f"{job.get('location', '')} {job.get('title', '')}".lower()
-        if re.search(r"\b(?:europe|europa|european union|eu|emea|cet|cest)\b", loc_blob):
-            _add("EU", "Europe", "🇪🇺")
-        elif re.search(r"\b(?:worldwide|global|anywhere)\b", loc_blob):
-            _add("WORLD", "Worldwide", "🌍")
 
     return found[:4] if found else [{"code": "?", "name": "Unknown", "flag": "🏳️?"}]
 
@@ -524,7 +524,8 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 continue
 
             cached = seen_cache.get(url)
-            if cached is not None:
+            use_cache = cached is not None and (not cached.get("ok") or bool(company or ("company" in cached)))
+            if use_cache:
                 if not cached.get("ok"):
                     print("    -> skipped: previously rejected (cache)")
                     stats["stale"] += 1
@@ -533,6 +534,8 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 date_posted = cached.get("date_posted", "Unverified (Check ATS)")
                 final_url = cached.get("final_url", url)
                 description = cached.get("description") or job.get("description", "")
+                if not job.get("company") and cached.get("company"):
+                    job["company"] = cached["company"]
             elif (not allow_freelance) and is_freelance_offer(job):
                 ok = True
                 date_posted = job.get("date_hint") or today_iso
@@ -543,6 +546,7 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 seen_cache[url] = {
                     "seen_at": today_iso, "ok": True,
                     "date_posted": date_posted, "final_url": final_url, "description": description,
+                    "company": job.get("company", ""),
                 }
             else:
                 fast_done = False
@@ -560,17 +564,22 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                         seen_cache[url] = {
                             "seen_at": today_iso, "ok": True,
                             "date_posted": date_posted, "final_url": final_url, "description": description,
+                            "company": job.get("company", ""),
                         }
                 if not fast_done:
                     print("    .. opening posting in headless browser to verify date")
                     ok, date_posted, final_url, description = verify_job_posting_with_playwright(url, page=_get_page())
                     if date_posted == "Unverified (Check ATS)" and job.get("date_hint"):
                         date_posted = job["date_hint"]
+                    pmeta = get_verified_page_meta(final_url) or get_verified_page_meta(url)
+                    if not job.get("company") and pmeta.get("company"):
+                        job["company"] = pmeta["company"]
                     # Transient errors must not poison the cache; "Gone"/stale results are cached.
                     if not str(date_posted).startswith("Error"):
                         seen_cache[url] = {
                             "seen_at": today_iso, "ok": ok,
                             "date_posted": date_posted, "final_url": final_url, "description": description,
+                            "company": job.get("company", ""),
                         }
             if not ok:
                 if str(date_posted).startswith("Error:"):
@@ -580,6 +589,18 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                     print("    -> rejected: stale (>7d), aggregator or unreachable")
                     stats["stale"] += 1
                 continue
+
+            # If company was unknown initially and recovered from cache/LinkedIn/JSON-LD, enforce tracker & Gmail checks now
+            if not company and job.get("company"):
+                company = job["company"]
+                if already_in_tracker(company, tracker):
+                    print(f"    -> skipped: already in tracker ({company})")
+                    stats["tracker"] += 1
+                    continue
+                if live_gmail_company_check(gmail_service, company):
+                    print(f"    -> skipped: Gmail double-check found recent application email for {company}")
+                    stats["gmail"] += 1
+                    continue
 
             # Guard against LinkedIn f_WT=2 false-positives (on-site/hybrid jobs in another city mixed into remote search)
             if job.get("linkedin_wt_remote"):

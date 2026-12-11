@@ -216,7 +216,7 @@ def build_remote_region_regex(profile: Optional[Dict] = None) -> re.Pattern:
     if _has("united states", "usa", "north america"):
         extras.extend(["united states", "usa", "u.s.", "us-remote", "north america", "americas", "est", "pst", "cst"])
     if _has("united kingdom", "uk", "britain"):
-        extras.extend(["united kingdom", "great britain", "england", "london", "gmt", "bst"])
+        extras.extend(["united kingdom", "uk", "great britain", "england", "london", "gmt", "bst"])
 
     patterns = []
     seen = set()
@@ -230,9 +230,119 @@ def build_remote_region_regex(profile: Optional[Dict] = None) -> re.Pattern:
             patterns.append(r"(?<!\w)anywhere(?!\w)(?!\s+in\s+(?!the\s+world\b))")
         else:
             patterns.append(rf"(?<!\w){re.escape(tl)}(?!\w)")
+    if _has("united states", "usa", "north america") and "us" not in seen:
+        # Case-sensitive uppercase "US" (e.g. "Remote - US") without matching English pronoun "us"
+        patterns.append(r"(?-i:(?<!\w)US(?!\w))")
     if not patterns:
         return re.compile(r".*", re.IGNORECASE)
     return re.compile("|".join(patterns), re.IGNORECASE)
+
+
+_TITLE_GEO_SCOPES: List[Tuple[Tuple[str, ...], str]] = [
+    (("united states", "usa", "us", "north america", "americas", "amer"),
+     r"\b(?:united\s+states|usa|u\.s\.a?\.?|north\s+america|socal|norcal|california|texas|new\s+york|silicon\s+valley)\b|(?-i:\b(?:US|AMER)\b)"),
+    (("united kingdom", "uk", "britain", "england"),
+     r"\b(?:united\s+kingdom|great\s+britain|england|scotland|wales|london)\b|(?-i:\bUK\b)"),
+    (("spain", "españa", "espana", "iberia"),
+     r"\b(?:spain|españa|espana|madrid|barcelona|valencia|sevilla|málaga|malaga|bilbao)\b"),
+    (("germany", "deutschland", "alemania", "dach"),
+     r"\b(?:germany|deutschland|alemania|berlin|munich|münchen|hamburg|frankfurt)\b|(?-i:\bDACH\b)"),
+    (("france", "francia"),
+     r"\b(?:france|francia|paris|lyon|toulouse|marseille)\b"),
+    (("italy", "italia"),
+     r"\b(?:italy|italia|milan|milano|rome|roma|turin|torino)\b"),
+    (("netherlands", "holland", "holanda", "benelux"),
+     r"\b(?:netherlands|holland|holanda|amsterdam|rotterdam|utrecht|benelux)\b"),
+    (("belgium", "bélgica", "belgica", "benelux"),
+     r"\b(?:belgium|bélgica|belgica|brussels|antwerp)\b"),
+    (("ireland", "irlanda"),
+     r"\b(?:ireland|irlanda|dublin)\b"),
+    (("sweden", "suecia", "nordics"),
+     r"\b(?:sweden|suecia|stockholm|gothenburg|nordics)\b"),
+    (("norway", "noruega", "nordics"),
+     r"\b(?:norway|noruega|oslo)\b"),
+    (("denmark", "dinamarca", "nordics"),
+     r"\b(?:denmark|dinamarca|copenhagen)\b"),
+    (("finland", "finlandia", "nordics"),
+     r"\b(?:finland|finlandia|helsinki)\b"),
+    (("poland", "polonia"),
+     r"\b(?:poland|polonia|warsaw|krakow|wroclaw)\b"),
+    (("portugal", "iberia"),
+     r"\b(?:portugal|lisbon|lisboa|porto)\b"),
+    (("switzerland", "suiza", "dach"),
+     r"\b(?:switzerland|suiza|zurich|zürich|geneva)\b"),
+    (("austria", "dach"),
+     r"\b(?:austria|vienna|wien)\b"),
+    (("canada", "north america", "americas", "amer"),
+     r"\b(?:canada|canadá|toronto|vancouver|montreal|ottawa)\b"),
+    (("australia", "anz", "apac"),
+     r"\b(?:australia|sydney|melbourne|brisbane)\b|(?-i:\bANZ\b)"),
+    (("new zealand", "anz", "apac"),
+     r"\b(?:new\s+zealand|auckland|wellington)\b"),
+    (("brazil", "brasil", "latam", "south america", "latin america"),
+     r"\b(?:brazil|brasil|são\s+paulo|sao\s+paulo)\b"),
+    (("mexico", "méxico", "latam", "latin america"),
+     r"\b(?:mexico|méxico|guadalajara|monterrey)\b"),
+    (("india", "apac"),
+     r"\b(?:india|bangalore|bengaluru|mumbai|hyderabad|pune|delhi)\b"),
+    (("japan", "apac"),
+     r"\b(?:japan|tokyo)\b"),
+    (("singapore", "apac"),
+     r"\b(?:singapore)\b"),
+    (("turkey", "türkiye", "turkiye"),
+     r"\b(?:turkey|türkiye|turkiye|istanbul)\b"),
+    (("latam", "latin america", "south america"),
+     r"\b(?:latam|latin\s+america|south\s+america)\b"),
+    (("apac", "asia"),
+     r"\b(?:apac|asia[-\s]?pacific)\b"),
+    (("mena", "middle east"),
+     r"\b(?:mena|middle\s+east|dubai|uae|saudi\s+arabia|riyadh)\b"),
+]
+_BROAD_REGION_PATTERNS = {
+    "europe": r"\b(?:europe|europa|european\s+union|eu)\b",
+    "european union": r"\b(?:europe|europa|european\s+union|eu)\b",
+    "eu": r"\b(?:europe|europa|european\s+union|eu)\b",
+    "emea": r"\bemea\b",
+    "worldwide": r"\bworldwide\b",
+}
+
+
+def title_targets_foreign_country(title: str, profile: Optional[Dict] = None) -> bool:
+    """True when `title` explicitly scopes the role to a foreign country/sub-region
+    (e.g. '| UK | Remote', '- France', '- Benelux', '- SoCal') not matching the user's profile."""
+    t = (title or "").strip()
+    if not t:
+        return False
+    p = profile or load_profile()
+    loc = p.get("location") or {}
+    allowed_tokens = set()
+    country = (loc.get("country") or "").strip().lower()
+    if country:
+        allowed_tokens.add(country)
+    cc = (loc.get("country_code") or "").strip().lower()
+    if cc:
+        allowed_tokens.add(cc)
+    for r in (loc.get("remote_regions") or []):
+        rl = str(r).strip().lower()
+        if rl:
+            allowed_tokens.add(rl)
+
+    # Check if the title explicitly mentions one of the user's allowed broad regions (e.g. EMEA/Europe)
+    has_allowed_broad = any(
+        re.search(pat, t, re.IGNORECASE)
+        for key, pat in _BROAD_REGION_PATTERNS.items()
+        if key in allowed_tokens
+    )
+    if has_allowed_broad:
+        return False
+
+    matched_foreign = False
+    for keys, pat in _TITLE_GEO_SCOPES:
+        if re.search(pat, t, re.IGNORECASE):
+            if any(k in allowed_tokens for k in keys):
+                return False
+            matched_foreign = True
+    return matched_foreign
 
 
 _BARE_REMOTE_RE = re.compile(

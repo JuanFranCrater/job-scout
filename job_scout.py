@@ -1091,28 +1091,81 @@ def live_gmail_company_check(service, company_name: str) -> bool:
     return matched
 
 
+_VERIFIED_PAGE_META: Dict[str, Dict[str, str]] = {}
+
+
+def get_verified_page_meta(url: str) -> Dict[str, str]:
+    """Returns extra JSON-LD metadata (such as hiringOrganization name) captured by `_verify_page`."""
+    return _VERIFIED_PAGE_META.get(url) or {}
+
+
+def _extract_json_ld_company(json_ld_items: list) -> str:
+    for item in json_ld_items:
+        if not isinstance(item, dict):
+            continue
+        org = item.get("hiringOrganization")
+        if isinstance(org, dict):
+            name = (org.get("name") or "").strip()
+            if name:
+                return name
+        elif isinstance(org, str) and org.strip():
+            return org.strip()
+    return ""
+
+
+def _extract_json_ld_salary(json_ld_items: list) -> str:
+    for item in json_ld_items:
+        if not isinstance(item, dict):
+            continue
+        bs = item.get("baseSalary")
+        if not isinstance(bs, dict):
+            continue
+        cur = (bs.get("currency") or "").strip()
+        val = bs.get("value")
+        if isinstance(val, dict):
+            raw_v = val.get("value")
+            if isinstance(raw_v, str) and raw_v.strip():
+                return raw_v.strip()
+            lo, hi = val.get("minValue"), val.get("maxValue")
+            if lo and hi and lo != hi:
+                return f"{cur}{lo} - {cur}{hi}".strip()
+            if hi or lo:
+                return f"{cur}{hi or lo}".strip()
+        elif isinstance(val, (str, int, float)) and str(val).strip():
+            return f"{cur}{val}".strip()
+    return ""
+
+
 def _extract_job_description(soup: BeautifulSoup, json_ld_items: list) -> str:
     """Extracts plain-text job description from JSON-LD or common job board selectors."""
+    sal_prefix = _extract_json_ld_salary(json_ld_items)
+    body = ""
     for item in json_ld_items:
         if isinstance(item, dict) and item.get("description"):
             first_pass = BeautifulSoup(str(item["description"]), "html.parser").get_text(separator="\n", strip=True)
             raw = BeautifulSoup(first_pass, "html.parser").get_text(separator="\n", strip=True)
             if len(raw) > 40:
-                return raw
+                body = raw
+                break
 
-    for sel in (
-        ".show-more-less-html__markup",
-        ".description__text",
-        "[data-testid='job-description']",
-        "main",
-        "article",
-    ):
-        node = soup.select_one(sel)
-        if node:
-            text = node.get_text(separator="\n", strip=True)
-            if len(text) > 80:
-                return text[:6000]
-    return ""
+    if not body:
+        for sel in (
+            ".show-more-less-html__markup",
+            ".description__text",
+            "[data-testid='job-description']",
+            "main",
+            "article",
+        ):
+            node = soup.select_one(sel)
+            if node:
+                text = node.get_text(separator="\n", strip=True)
+                if len(text) > 80:
+                    body = text[:6000]
+                    break
+
+    if sal_prefix and sal_prefix.lower() not in body.lower():
+        return f"Salary: {sal_prefix}\n{body}"[:6000]
+    return body
 
 
 def _iter_json_ld(data):
@@ -1161,6 +1214,11 @@ def _verify_page(page, url: str, max_age_days: int = 7) -> Tuple[bool, Optional[
                 continue
 
         description = _extract_job_description(soup, json_ld_items)
+        ld_company = _extract_json_ld_company(json_ld_items)
+        if ld_company:
+            meta_entry = {"company": ld_company}
+            _VERIFIED_PAGE_META[url] = meta_entry
+            _VERIFIED_PAGE_META[final_url] = meta_entry
 
         if date_posted_result is not None:
             return is_valid_date, date_posted_result, final_url, description

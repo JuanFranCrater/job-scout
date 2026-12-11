@@ -33,6 +33,7 @@ from config import (
     is_valid_location,
     load_profile,
     location_matches_city,
+    title_targets_foreign_country,
 )
 from taxonomy import is_tech_profile
 from utils import age_days as _age_days
@@ -98,6 +99,8 @@ def is_relevant_title(title: str) -> bool:
 
     reject_kws = [str(k).lower() for k in (targ.get("reject_title_keywords") or []) if str(k).strip()]
     if any_word_in(reject_kws, t):
+        return False
+    if title_targets_foreign_country(title, profile):
         return False
     if not targ.get("allow_junior", False) and any_word_in(_JUNIOR_TITLE_TERMS, t):
         return False
@@ -257,7 +260,7 @@ def _parse_manfred_card(a, slug: str) -> tuple[str, str, str]:
         title = slug.replace("-", " ")
 
     company = ""
-    img = a.select_one("img[alt]")
+    img = a.select_one("img[alt]") or (a.parent.select_one("img[alt]") if a.parent else None)
     if img:
         alt = (img.get("alt") or "").strip()
         if alt and alt.lower() not in ("logo", "company", "empresa", "manfred"):
@@ -455,6 +458,20 @@ _REMOTIVE_SLUGS = {
 }
 
 
+def _extract_wwr_hq(desc: str) -> str:
+    """Extracts the 'Headquarters:' location value from a WeWorkRemotely RSS description."""
+    lines = [ln.strip() for ln in (desc or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    m = re.match(r"^headquarters:\s*(.*)$", lines[0], re.IGNORECASE)
+    if not m:
+        return ""
+    val = m.group(1).strip()
+    if not val and len(lines) > 1:
+        val = lines[1].strip()
+    return "" if val.lower().startswith("url:") else val
+
+
 def _wwr_feeds(profile: Dict) -> List[str]:
     targ = profile.get("targeting") or {}
     slugs = targ.get("weworkremotely_feeds")
@@ -584,8 +601,17 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
                         continue
                     if not region_re.search(region):
                         continue
-                    loc = f"{region} (100% remote)"
                     desc = _clean_html_desc(item.findtext("description") or "")
+                    hq = _extract_wwr_hq(desc)
+                    loc = f"{region} (100% remote)"
+                    if hq:
+                        hq_low = hq.lower()
+                        hq_has_remote = bool(re.search(r"\bremote\b", hq_low))
+                        hq_bare_remote = bool(re.fullmatch(r"(?:100%\s*)?(?:fully?\s+)?remote(?:-friendly)?", hq_low))
+                        if (hq_has_remote and not hq_bare_remote) or ("only" in region.lower()):
+                            if not (region_re.search(hq) or location_matches_city(hq, profile)):
+                                continue
+                            loc = hq if hq_has_remote else f"{hq} (100% remote)"
                     job = _job(title, company, loc, link, "WeWorkRemotely", "EN")
                     job["date_hint"] = posted[:10]
                     job["description"] = desc
