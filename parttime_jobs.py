@@ -281,7 +281,7 @@ def run_parttime(tracker: Optional[Dict[str, Dict]] = None, log=print) -> List[D
     profile = load_profile()
     tracker = tracker or {}
     raw = search_linkedin_parttime(profile, log=log)
-    out = [j for j in raw if not (j.get("company") and already_in_tracker(j["company"], tracker))]
+    out = [j for j in raw if not (j.get("company") and already_in_tracker(j["company"], tracker, role=j.get("title", "")))]
     out.sort(key=lambda j: (not j.get("commission_heavy", False), j.get("match_score", 0), j.get("date_posted", "")), reverse=True)
     out = dedup_company_title(out)
     log(f"[PartTime] {len(out)} verified local part-time offers")

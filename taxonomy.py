@@ -20,7 +20,7 @@ TAG_RULES = [
     ("Full-stack", r"full[- ]?stack"),
     ("QA", r"\bqa\b|automation engineer|\bsdet\b|quality assurance|test automation|automation tester|tester|calidad"),
     ("DevOps", r"devops|\bsre\b|site reliability|platform engineer|build engineer|release engineer|developer experience|\bdevex\b|ci/cd"),
-    ("Product", r"product owner|product manager|product engineer|ingeniero de producto|technical product|delivery manager|project manager|scrum master"),
+    ("Product", r"product owner|product manager|product engineer|ingeniero de producto|technical product|delivery manager|(?:(?:it|tech(?:nical)?|digital|software|agile|ai|ia|cloud|mobile|web)\s+project manager|project manager\s*[-–—:(/]?\s*(?:it|tech(?:nical)?|digital|software|agile|ai|ia|t[eé]cnico|producto\s+digital))|scrum master"),
     ("Solutions", r"solutions? (engineer|architect|consultant)|sales engineer|technical account|forward deployed|customer engineer|support engineer|pre-?sales|implementation engineer|ingeniero de soluciones|arquitecto de soluciones"),
     ("GameDev", r"\bunity\b|\bunreal\b|\bgodot\b|game (developer|engineer|programmer)|gameplay|desarrollador(a)? de videojuegos|videojuegos"),
 ]

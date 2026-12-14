@@ -13,6 +13,7 @@ from config import (
     ROOT,
     get_blocked_towns,
     get_city_terms,
+    get_max_age_days,
     get_min_match_score,
     load_profile,
     location_matches_city,
@@ -20,6 +21,7 @@ from config import (
 )
 from job_scout import (
     LOOKBACK_DAYS,
+    _roles_compatible,
     fetch_linkedin_job_meta,
     get_verified_page_meta,
     live_gmail_company_check,
@@ -27,6 +29,7 @@ from job_scout import (
 )
 from taxonomy import annotate, is_tech_profile
 from utils import (
+    age_days as _age_days,
     any_word_in,
     atomic_write_json,
     dedup_company_title,
@@ -54,7 +57,23 @@ FREELANCE_PATTERNS = re.compile(
 # Bare "freelance"/"contractor" only counts when it is part of the title or location
 FREELANCE_TITLE_PATTERNS = re.compile(r"\b(?:freelance|freelancer|contractor|autónomo|autonomo)\b|\(contract\)", re.IGNORECASE)
 FREELANCE_SOURCES = {"freelancermap", "toptal", "malt"}
-FREELANCE_COMPANIES = {"lemon.io", "toptal", "freelancermap b2b", "turing", "gun.io"}
+FREELANCE_COMPANIES = {
+    "lemon.io", "toptal", "freelancermap b2b", "turing", "gun.io",
+    "proxify", "proxify ab", "andela", "bairesdev", "crossover", "flexiple",
+}
+_STAFFING_AGENCY_KEYS = {
+    "hays", "alten", "jobgether", "michaelpage", "robertwalters", "randstad",
+    "adecco", "manpower", "akkodis", "modis", "procesia", "scalian", "astek",
+    "nesfircroft", "ferchau", "harveynash", "nigelfrank", "tenthrevolution",
+    "kforce", "pagepersonnel", "springprofessional", "walterspeople",
+    "knowmadmood", "talan", "capgemini", "capgeminiengineering", "ust",
+}
+
+
+def is_staffing_agency(company: str) -> bool:
+    """True for recruiting agencies / multi-client consultancies whose postings belong to distinct clients."""
+    key = normalize_company_key(company)
+    return bool(key and key in _STAFFING_AGENCY_KEYS)
 
 COUNTRY_RULES = [
     ("ES", "Spain", "🇪🇸", r"\b(?:spain|españa|málaga|malaga|madrid|barcelona|valencia|sevilla|seville|bilbao|zaragoza|granada|andalusia|andalucía|catalonia|cataluña)\b"),
@@ -137,13 +156,15 @@ def is_freelance_offer(job: Dict) -> bool:
     return bool(FREELANCE_PATTERNS.search(f"{title_loc} {job.get('description', '')}"))
 
 
-def already_in_tracker(company: str, tracker: Dict[str, Dict]) -> bool:
+def already_in_tracker(company: str, tracker: Dict[str, Dict], role: str = "") -> bool:
     """Matches the company (exact key, shared prefix of >=6 chars, or fuzzy >=0.90);
-    True if applied within LOOKBACK_DAYS or marked Skip."""
+    True if marked Skip, or applied within LOOKBACK_DAYS. For staffing agencies and
+    multi-client consultancies, requires a compatible role when `role` is supplied."""
     key = normalize_company_key(company)
     if not key:
         return False
     cutoff = (datetime.date.today() - datetime.timedelta(days=LOOKBACK_DAYS)).isoformat()
+    agency = bool(role) and key in _STAFFING_AGENCY_KEYS
 
     def _same(n: str) -> bool:
         if not n:
@@ -156,12 +177,18 @@ def already_in_tracker(company: str, tracker: Dict[str, Dict]) -> bool:
         return difflib.SequenceMatcher(None, key, n).ratio() >= FUZZY_THRESHOLD
 
     for tkey, entry in tracker.items():
-        names = {tkey, normalize_company_key(entry.get("company_name", ""))}
+        base_tkey = tkey.split("__", 1)[0]
+        names = {base_tkey, normalize_company_key(entry.get("company_name", ""))}
         if not any(_same(n) for n in names):
             continue
         if entry.get("status", "").startswith("Skip"):
             return True
         if entry.get("last_update_date", entry.get("date_applied", "")) >= cutoff:
+            if agency:
+                ex_role = entry.get("role_title", "")
+                if ex_role and _roles_compatible(role, ex_role):
+                    return True
+                continue
             return True
     return False
 
@@ -476,6 +503,7 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
     allow_freelance = bool((profile.get("work_model") or {}).get("allow_freelance", False))
     verified = []
     min_score = get_min_match_score(profile)
+    max_age_days = get_max_age_days(profile)
     seen_cache = _load_seen_urls()
     today_iso = datetime.date.today().isoformat()
 
@@ -514,11 +542,11 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 company = _resolve_linkedin_company(url)
                 if company:
                     job["company"] = company
-            if company and already_in_tracker(company, tracker):
+            if company and already_in_tracker(company, tracker, role=job.get("title", "")):
                 print("    -> skipped: already in tracker (applied/skipped)")
                 stats["tracker"] += 1
                 continue
-            if company and live_gmail_company_check(gmail_service, company):
+            if company and not is_staffing_agency(company) and live_gmail_company_check(gmail_service, company):
                 print(f"    -> skipped: Gmail double-check found recent application email for {company}")
                 stats["gmail"] += 1
                 continue
@@ -568,7 +596,9 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                         }
                 if not fast_done:
                     print("    .. opening posting in headless browser to verify date")
-                    ok, date_posted, final_url, description = verify_job_posting_with_playwright(url, page=_get_page())
+                    ok, date_posted, final_url, description = verify_job_posting_with_playwright(
+                        url, max_age_days=max_age_days, page=_get_page()
+                    )
                     if date_posted == "Unverified (Check ATS)" and job.get("date_hint"):
                         date_posted = job["date_hint"]
                     pmeta = get_verified_page_meta(final_url) or get_verified_page_meta(url)
@@ -586,18 +616,23 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                     print(f"    -> rejected: transient fetch error ({date_posted})")
                     stats["err"] += 1
                 else:
-                    print("    -> rejected: stale (>7d), aggregator or unreachable")
+                    print(f"    -> rejected: stale (>{max_age_days}d), aggregator or unreachable")
                     stats["stale"] += 1
+                continue
+            posted_age = _age_days(date_posted)
+            if posted_age is not None and posted_age > max_age_days:
+                print(f"    -> rejected: stale posting ({date_posted}, >{max_age_days}d)")
+                stats["stale"] += 1
                 continue
 
             # If company was unknown initially and recovered from cache/LinkedIn/JSON-LD, enforce tracker & Gmail checks now
             if not company and job.get("company"):
                 company = job["company"]
-                if already_in_tracker(company, tracker):
+                if already_in_tracker(company, tracker, role=job.get("title", "")):
                     print(f"    -> skipped: already in tracker ({company})")
                     stats["tracker"] += 1
                     continue
-                if live_gmail_company_check(gmail_service, company):
+                if not is_staffing_agency(company) and live_gmail_company_check(gmail_service, company):
                     print(f"    -> skipped: Gmail double-check found recent application email for {company}")
                     stats["gmail"] += 1
                     continue
@@ -616,7 +651,13 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 )
                 plain_remote = bool(
                     re.search(
-                        r"(?<!no\s)(?<!not\s)(?<!non-)(?<!sin\s)\b(?:remote|remoto|teletrabajo|work\s+from\s+home|desde\s+casa)\b",
+                        r"(?<!no\s)(?<!not\s)(?<!non-)(?<!sin\s)(?:"
+                        r"\b(?:teletrabajo|work\s+from\s+home|working\s+from\s+home|desde\s+casa|"
+                        r"work(?:ing)?\s+remotely|remote[- ]first|remote[- ]friendly|"
+                        r"remote\s+(?:work|working|role|position|job|opportunity|contract|team|company|culture|setup|model|option|flexibility|in\s+spain|from\s+spain|across|europe|eu|emea)|"
+                        r"(?:en|de|trabajo|puesto|modalidad|posici[oó]n|opci[oó]n|100%)\s+remot[oa]s?)\b|"
+                        r"\(\s*(?:remote|remoto|teletrabajo)\s*\)"
+                        r")",
                         desc_full,
                         re.I,
                     )

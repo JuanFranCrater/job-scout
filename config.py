@@ -27,7 +27,8 @@ def normalize_company_key(name: str) -> str:
     cleaned = re.sub(r"[^\w\s]|_", "", name).strip().lower()
     noise = (
         r"\s+(hiring team|talent acquisition|talent team|recruiting team|careers|"
-        r"es|s l|sl|s a|sa|inc|llc|ltd|gmbh|bv|sas|group|españa|spain|latam|usa|uk)$"
+        r"es|s l u|slu|s l|sl|s a u|sau|s a|sa|unipersonal|holding|inc|llc|ltd|"
+        r"gmbh|bv|sas|group|españa|espana|spain|iberia|latam|usa|uk)$"
     )
     prev = None
     while prev != cleaned:
@@ -599,6 +600,16 @@ def get_min_match_score(profile: Optional[Dict] = None) -> float:
         return float((p.get("targeting") or {}).get("min_match_score", 3.0))
     except (TypeError, ValueError):
         return 3.0
+
+
+def get_max_age_days(profile: Optional[Dict] = None, default: int = 7) -> int:
+    """Maximum posting age in days for main-feed discovery/verification (targeting.max_age_days, default 7)."""
+    p = profile or load_profile()
+    try:
+        val = int((p.get("targeting") or {}).get("max_age_days", default))
+        return max(1, min(90, val))
+    except (TypeError, ValueError):
+        return default
 
 
 def is_spain_profile(profile: Optional[Dict] = None) -> bool:

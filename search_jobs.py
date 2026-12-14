@@ -29,15 +29,17 @@ from config import (
     ROOT,
     build_remote_region_regex,
     get_linkedin_locations,
+    get_max_age_days,
     is_spain_profile,
     is_valid_location,
     load_profile,
     location_matches_city,
+    strip_region_qualifiers,
     title_targets_foreign_country,
 )
 from taxonomy import is_tech_profile
 from utils import age_days as _age_days
-from utils import any_word_in, load_json_safe, role_matches, ticjob_company
+from utils import any_word_in, load_json_safe, role_matches, teamtailor_locations, ticjob_company
 
 if TYPE_CHECKING:  # Playwright is only needed for the optional Spain browser boards
     from playwright.sync_api import Page
@@ -49,6 +51,7 @@ _LINKEDIN_HEADERS = {
 _LINKEDIN_MAX_STRIKES = 4  # cumulative; a successful request only decays the counter by one
 _LINKEDIN_STRIKES = 0
 _LINKEDIN_STOPPED = False
+_LINKEDIN_STOPPED_AT = 0.0
 _TECNO_BLOCKED = False
 
 PRODUCT_KEYWORDS = ["product owner", "product manager"]
@@ -147,7 +150,7 @@ def _is_linkedin_blocked(resp: requests.Response) -> bool:
 
 def _fetch_linkedin_html(session: requests.Session, url: str) -> str:
     """Fetches LinkedIn public job search HTML over HTTP with rate-limit backoff and circuit breaker."""
-    global _LINKEDIN_STRIKES, _LINKEDIN_STOPPED
+    global _LINKEDIN_STRIKES, _LINKEDIN_STOPPED, _LINKEDIN_STOPPED_AT
     if _LINKEDIN_STOPPED:
         return ""
     for attempt in range(2):
@@ -160,6 +163,7 @@ def _fetch_linkedin_html(session: requests.Session, url: str) -> str:
         reason = f"HTTP {r.status_code}" if r.status_code in (429, 999) else "login/authwall"
         if _LINKEDIN_STRIKES >= _LINKEDIN_MAX_STRIKES:
             _LINKEDIN_STOPPED = True
+            _LINKEDIN_STOPPED_AT = time.time()
             print(f"[LinkedIn] persistent rate limiting ({reason}, strike {_LINKEDIN_STRIKES}/{_LINKEDIN_MAX_STRIKES}); stopping LinkedIn for this run (partial results kept)")
             return ""
         if attempt == 0:
@@ -196,10 +200,11 @@ def _search_linkedin(session: requests.Session, query: str, lang: str, profile: 
                 tm = card.select_one("time")
                 loc_raw = l.get_text(" ", strip=True) if l else ""
                 # Only treat a LinkedIn f_WT=2 card as already-confirmed remote when the card itself
-                # says remote OR is country/region-wide (no city comma). LinkedIn mixes on-site city
-                # jobs into f_WT=2 when matches are sparse, so specific-city cards are deferred to
-                # verify_jobs.py to verify remote wording in the actual job description.
-                is_region_wide = bool(loc_raw and "," not in loc_raw and region_re.search(loc_raw))
+                # says remote OR is country/region-wide (no city comma, and not a metro area like
+                # 'Greater Madrid Metropolitan Area'). LinkedIn mixes on-site city jobs into f_WT=2
+                # when matches are sparse, so specific-city/metro cards are deferred to verify_jobs.py.
+                loc_stripped = strip_region_qualifiers(loc_raw)
+                is_region_wide = bool(loc_stripped and "," not in loc_raw and region_re.search(loc_stripped))
                 card_says_remote = bool(re.search(r"\b(remote|remoto|teletrabajo)\b", loc_raw, re.I))
                 if extra == "&f_WT=2" and (card_says_remote or is_region_wide):
                     loc = loc_raw if card_says_remote else f"{loc_raw} remote"
@@ -260,11 +265,15 @@ def _parse_manfred_card(a, slug: str) -> tuple[str, str, str]:
         title = slug.replace("-", " ")
 
     company = ""
-    img = a.select_one("img[alt]") or (a.parent.select_one("img[alt]") if a.parent else None)
-    if img:
+    img_candidates = list(a.select("img[alt]"))
+    if a.parent and len(a.parent.select("a[href*='/ofertas-empleo/']")) == 1:
+        img_candidates.extend(a.parent.select("img[alt]"))
+    for img in img_candidates:
         alt = (img.get("alt") or "").strip()
         if alt and alt.lower() not in ("logo", "company", "empresa", "manfred"):
             company = re.sub(r"\s*logo\s*$", "", alt, flags=re.I).strip()
+            if company:
+                break
 
     low = raw_text.lower()
     m_city = re.search(
@@ -354,6 +363,9 @@ _ATS_DISPLAY_NAMES = {
     "runpod": "RunPod",
     "blablacar": "BlaBlaCar",
     "jobandtalent": "Jobandtalent",
+    "tripledotstudios": "Tripledot Studios",
+    "voodoo": "Voodoo",
+    "supercell": "Supercell",
 }
 
 
@@ -366,9 +378,11 @@ def _ats_company_name(slug: str, api_name: str = "") -> str:
     return (slug or "").replace("-", " ").title()
 
 
-def search_ats_boards(max_age_days: int = 21) -> List[Dict]:
+def search_ats_boards(max_age_days: int | None = None) -> List[Dict]:
     """Queries public job-board APIs (Greenhouse / Ashby / Lever / Workable) in parallel."""
     profile = load_profile()
+    if max_age_days is None:
+        max_age_days = get_max_age_days(profile)
     region_re = build_remote_region_regex(profile)
     out: List[Dict] = []
     wl = _load_watchlist()
@@ -485,10 +499,12 @@ def _wwr_feeds(profile: Dict) -> List[str]:
     return [f"https://weworkremotely.com/categories/{slug}.rss" for slug in slugs]
 
 
-def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
+def search_remote_feeds(max_age_days: int | None = None) -> List[Dict]:
     """Queries public JSON/RSS remote job boards (Remotive, RemoteOK, Jobicy, WeWorkRemotely,
     RealWorkFromAnywhere, WorkingNomads, and EU boards when relevant)."""
     profile = load_profile()
+    if max_age_days is None:
+        max_age_days = get_max_age_days(profile)
     if not (profile.get("work_model") or {}).get("remote", True):
         return []
 
@@ -777,17 +793,21 @@ def search_remote_feeds(max_age_days: int = 7) -> List[Dict]:
     return out
 
 
-def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
+def search_local_company_feeds(max_age_days: int | None = None) -> List[Dict]:
     """Queries Teamtailor RSS & SmartRecruiters APIs listed in local_companies.json (+ Ticjob if Spain)."""
     profile = load_profile()
+    if max_age_days is None:
+        max_age_days = get_max_age_days(profile)
     out: List[Dict] = []
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     local_file = ROOT / "local_companies.json"
     local_cfg = load_json_safe(local_file, {}, use_backup=False)
     if not isinstance(local_cfg, dict):
         local_cfg = {}
-    country = ((profile.get("location") or {}).get("country") or "").strip()
-    city = ((profile.get("location") or {}).get("city") or "").strip()
+    loc_cfg = profile.get("location") or {}
+    country = (loc_cfg.get("country") or "").strip()
+    country_code = (loc_cfg.get("country_code") or "").strip().lower()
+    city = (loc_cfg.get("city") or "").strip()
 
     # 1. Teamtailor RSS
     for slug in local_cfg.get("teamtailor") or []:
@@ -811,10 +831,9 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
                 if age is None or age > max_age_days or not is_relevant_title(title):
                     continue
                 desc = _clean_html_desc(desc_raw)
-                loc_nodes = [el.text for el in item.iter() if el.tag.endswith("location") and el.text]
-                loc_str = ", ".join(loc_nodes) if loc_nodes else (city or country or "Local")
+                loc_str = teamtailor_locations(item) or city or country or "Local"
                 remote_nodes = [el.text for el in item.iter() if el.tag.endswith("remoteStatus") and el.text]
-                if any("fully" in (rn or "").lower() for rn in remote_nodes):
+                if any("fully" in (rn or "").lower() for rn in remote_nodes) and not re.search(r"\b(?:hybrid|h[íi]brid[oa]|presencial|on-?site)\b", title, re.I):
                     loc_str = f"{loc_str} (100% remote)"
                 if not is_valid_location(loc_str, desc, profile):
                     continue
@@ -825,10 +844,13 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
         except Exception as e:
             print(f"[Teamtailor] {slug}: {type(e).__name__}")
 
-    # 2. SmartRecruiters
+    # 2. SmartRecruiters (filter by profile country_code so multinational boards don't bury local postings)
     for comp in local_cfg.get("smartrecruiters") or []:
         try:
-            r = requests.get(f"https://api.smartrecruiters.com/v1/companies/{comp}/postings?limit=100", headers=headers, timeout=10)
+            sr_url = f"https://api.smartrecruiters.com/v1/companies/{comp}/postings?limit=100"
+            if country_code:
+                sr_url += f"&country={urllib.parse.quote(country_code)}"
+            r = requests.get(sr_url, headers=headers, timeout=10)
             if r.status_code != 200:
                 continue
             for j in r.json().get("content", []):
@@ -838,8 +860,10 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
                 if age is None or age > max_age_days or not is_relevant_title(title):
                     continue
                 loc_obj = j.get("location") or {}
-                c_city = loc_obj.get("city", "")
-                c_country = loc_obj.get("country", "")
+                c_city = (loc_obj.get("city") or "").strip()
+                c_country = (loc_obj.get("country") or "").strip()
+                if country and country_code and c_country.lower() == country_code:
+                    c_country = country
                 is_rem = loc_obj.get("remote", False)
                 loc_str = f"{c_city}, {c_country}".strip(", ") + (" (100% remote)" if is_rem else "")
                 if not is_valid_location(loc_str, "", profile):
@@ -907,9 +931,10 @@ def search_local_company_feeds(max_age_days: int = 7) -> List[Dict]:
 
 def search_jobs() -> List[Dict]:
     """Runs all configured queries across sources, applies title/location filters and URL dedup."""
-    global _LINKEDIN_STRIKES, _LINKEDIN_STOPPED, _TECNO_BLOCKED
+    global _LINKEDIN_STRIKES, _LINKEDIN_STOPPED, _LINKEDIN_STOPPED_AT, _TECNO_BLOCKED
     _LINKEDIN_STRIKES = 0
     _LINKEDIN_STOPPED = False
+    _LINKEDIN_STOPPED_AT = 0.0
     _TECNO_BLOCKED = False
 
     profile = load_profile()

@@ -229,6 +229,30 @@ def ticjob_company(card) -> str:
     return ""
 
 
+def teamtailor_locations(item) -> str:
+    """Extracts clean 'City, Country' labels from Teamtailor RSS <tt:location> nodes
+    (which wrap <tt:city>, <tt:country>, <tt:name> child elements instead of direct text)."""
+    places = []
+    seen = set()
+    for el in item.iter():
+        if not el.tag.endswith("location"):
+            continue
+        children = {c.tag.split("}")[-1].lower(): (c.text or "").strip() for c in el}
+        city = children.get("city", "")
+        country = children.get("country", "")
+        name = children.get("name", "")
+        if city or country:
+            label = ", ".join(p for p in (city, country) if p)
+        elif name:
+            label = name
+        else:
+            label = (el.text or "").strip()
+        if label and label.lower() not in seen:
+            seen.add(label.lower())
+            places.append(label)
+    return "; ".join(places)
+
+
 def age_days(iso: Optional[str]) -> Optional[int]:
     """Days since an ISO date/datetime string (None when unparseable). 0 means today."""
     if not iso:

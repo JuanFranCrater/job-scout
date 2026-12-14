@@ -522,6 +522,32 @@ def _company_from_recruiter_sender(sender: str, sender_name: str) -> Optional[st
     return None
 
 
+def _clean_company_candidate(company: Optional[str]) -> Optional[str]:
+    """Cleans raw email addresses or 'Team @ Brand' strings so emails never become tracker company names."""
+    if not company:
+        return None
+    comp = re.sub(r"\s+", " ", company).strip(" \"'<>-–—")
+    if not comp or "@" not in comp:
+        return comp or None
+    # Patterns like "Talent Acquisition @ Acme" -> "Acme"
+    m_at_brand = re.search(r"\s@\s+(.+)$", comp)
+    if m_at_brand:
+        return m_at_brand.group(1).strip(" \"'<>-–—") or None
+    # Raw email address like "careers@acme.com" or "notifications@ats.bizneo.com"
+    m_email = re.search(r"[\w.\-+]+@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})", comp)
+    if m_email:
+        domain = m_email.group(1).lower().strip()
+        if domain in _NON_COMPANY_EMAIL_DOMAINS or any(domain.endswith("." + d) for d in _NON_COMPANY_EMAIL_DOMAINS):
+            return None
+        parts = domain.split(".")
+        root = parts[-3] if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net") else parts[-2]
+        root = re.sub(r"-(?:company|group|tech|careers|jobs|hr)$", "", root)
+        if len(root) >= 3:
+            return root.replace("-", " ").title()
+        return None
+    return comp
+
+
 def parse_application_email(subject: str, sender: str, snippet: str, body: str, date_iso: str) -> Optional[Dict]:
     """Parses EN/ES job application emails to extract company_name, role_title, status, portal, language."""
     sender_low = (sender or "").lower()
@@ -639,6 +665,7 @@ def parse_application_email(subject: str, sender: str, snippet: str, body: str, 
                 ):
                     role = cand_role
 
+    company = _clean_company_candidate(company)
     if not company:
         return None
 

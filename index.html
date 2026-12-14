@@ -344,7 +344,7 @@ function isFreelance(j) {
   if (typeof j.is_freelance === "boolean") return j.is_freelance;
   const src = String(j.source || "").toLowerCase();
   const comp = String(j.company || "").toLowerCase();
-  if (["freelancermap", "toptal", "malt"].includes(src) || ["lemon.io", "toptal", "freelancermap b2b"].includes(comp)) return true;
+  if (["freelancermap", "toptal", "malt"].includes(src) || ["lemon.io", "toptal", "freelancermap b2b", "turing", "gun.io", "proxify", "proxify ab", "andela", "bairesdev", "crossover", "flexiple"].includes(comp)) return true;
   const titleLoc = `${j.title || ""} ${j.location || ""}`;
   if (/\b(freelance|freelancer|contractor|autónomo|autonomo)\b|\(contract\)/i.test(titleLoc)) return true;
   const text = `${titleLoc} ${j.description || ""}`;

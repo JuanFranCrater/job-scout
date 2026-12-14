@@ -39,7 +39,15 @@ from config import (
 import search_jobs
 from search_jobs import is_relevant_title
 from utils import age_days as utils_age_days
-from utils import atomic_write_text, dedup_company_title, guess_language, load_json_safe, normalize_url, ticjob_company
+from utils import (
+    atomic_write_text,
+    dedup_company_title,
+    guess_language,
+    load_json_safe,
+    normalize_url,
+    teamtailor_locations,
+    ticjob_company,
+)
 
 COMPANIES_FILE = ROOT / "local_companies.json"
 HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept-Language": "en-US,en;q=0.9,es;q=0.8"}
@@ -178,9 +186,20 @@ def search_linkedin_local(profile: Dict, log=print) -> List[Dict]:
 
     queries = _get_local_linkedin_queries(profile)
     out: Dict[str, Dict] = {}
-    if getattr(search_jobs, "_LINKEDIN_STOPPED", False):
-        log("[Local][LinkedIn] skipped: the main flow was already rate-limited by LinkedIn in this run")
-        return []
+    main_was_limited = bool(getattr(search_jobs, "_LINKEDIN_STOPPED", False))
+    max_429s = MAX_LINKEDIN_429S
+    max_pages = MAX_PAGES_PER_QUERY
+    if main_was_limited:
+        stopped_at = float(getattr(search_jobs, "_LINKEDIN_STOPPED_AT", 0.0) or 0.0)
+        elapsed = time.time() - stopped_at if stopped_at else 999.0
+        if elapsed < 45.0:
+            wait_s = int(45.0 - elapsed) + 1
+            log(f"[Local][LinkedIn] cooling down {wait_s}s after main-flow rate limit before probing local jobs...")
+            time.sleep(wait_s)
+        else:
+            log("[Local][LinkedIn] main flow was rate-limited earlier; probing local jobs conservatively (1 page/query, 2 strikes max)")
+        max_429s = 2
+        max_pages = 1
     total_429s = 0
     with requests.Session() as session:
         for city in cities:
@@ -188,7 +207,7 @@ def search_linkedin_local(profile: Dict, log=print) -> List[Dict]:
             for qi, query in enumerate(queries, 1):
                 added = 0
                 retried_empty = False
-                for page in range(MAX_PAGES_PER_QUERY):
+                for page in range(max_pages):
                     params = dict(keywords=query, location=li_loc, f_TPR=MAX_AGE_LINKEDIN, start=page * 10)
                     r = None
                     for _ in range(2):
@@ -206,10 +225,11 @@ def search_linkedin_local(profile: Dict, log=print) -> List[Dict]:
                         if r.status_code != 429:
                             break
                         total_429s += 1
-                        log(f"[Local][LinkedIn] rate limited (429) on {city} q{qi} p{page}; backing off 25s (strike {total_429s}/{MAX_LINKEDIN_429S})")
-                        if total_429s >= MAX_LINKEDIN_429S:
+                        log(f"[Local][LinkedIn] rate limited (429) on {city} q{qi} p{page}; backing off 25s (strike {total_429s}/{max_429s})")
+                        if total_429s >= max_429s:
                             log("[Local][LinkedIn] persistent rate limiting, stopping LinkedIn (partial results kept)")
                             search_jobs._LINKEDIN_STOPPED = True
+                            search_jobs._LINKEDIN_STOPPED_AT = time.time()
                             return list(out.values())
                         time.sleep(25)
                     if r is None or r.status_code != 200:
@@ -414,13 +434,13 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
                 return found
             for item in ET.fromstring(r.content).findall(".//item"):
                 title = (item.findtext("title") or "").strip()
-                locs = ", ".join(el.text for el in item.iter() if el.tag.endswith("location") and el.text)
+                locs = teamtailor_locations(item)
                 try:
                     posted = email.utils.parsedate_to_datetime(item.findtext("pubDate") or "").isoformat()
                 except Exception:
                     posted = ""
                 text = f"{locs} {item.findtext('description') or ''}"
-                if (_in_local_city(locs, profile) or (not locs and _in_local_city(text, profile))) and _is_local_relevant_title(title, profile) \
+                if (_in_local_city(locs, profile, title) or (not locs and _in_local_city(text, profile, title))) and _is_local_relevant_title(title, profile) \
                         and (_age_days(posted) or 0 if posted else 0) <= MAX_AGE_DAYS_ATS:
                     comp_name = (slug.split(".")[-2] if "." in slug else slug).title()
                     found.append(_job(title, comp_name, locs or city, (item.findtext("link") or "").strip(),
@@ -471,6 +491,7 @@ def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=
         classify_job_category,
         detect_countries,
         is_freelance_offer,
+        is_staffing_agency,
         score_job,
     )
 
@@ -503,10 +524,10 @@ def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=
             stats["dup"] += 1
             continue
         seen_pairs.add(pair)
-        if company and already_in_tracker(company, tracker):
+        if company and already_in_tracker(company, tracker, role=job.get("title", "")):
             stats["tracker"] += 1
             continue
-        if company and gmail_service is not None:
+        if company and gmail_service is not None and not is_staffing_agency(company):
             if company not in gmail_cache:
                 try:
                     gmail_cache[company] = live_gmail_company_check(gmail_service, company)

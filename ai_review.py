@@ -63,6 +63,14 @@ _LAST_CALL_TS = 0.0
 _HALTED_REASON: Optional[str] = None
 _ACTIVE_MODEL: Optional[str] = None
 _CONSECUTIVE_5XX_BATCHES = 0
+_TRANSIENT_PAUSE = False
+
+
+def reset_transient_pause():
+    """Clears a temporary 5xx/timeout pause between pipeline phases (never clears quota/auth halts)."""
+    global _CONSECUTIVE_5XX_BATCHES, _TRANSIENT_PAUSE
+    _CONSECUTIVE_5XX_BATCHES = 0
+    _TRANSIENT_PAUSE = False
 
 
 def _load_env_file():
@@ -144,11 +152,12 @@ def _load_cache(profile: Optional[Dict] = None) -> Dict[str, Dict]:
     data = load_json_safe(AI_CACHE_FILE, None)
     if not isinstance(data, dict):
         return empty
-    if data.get("profile_hash") != _profile_hash(profile):
-        return empty
     cutoff = (datetime.date.today() - datetime.timedelta(days=45)).isoformat()
-    jobs = {k: v for k, v in (data.get("jobs") or {}).items() if isinstance(v, dict) and v.get("cached_at", "") >= cutoff}
     emails = {k: v for k, v in (data.get("emails") or {}).items() if isinstance(v, dict) and v.get("cached_at", "") >= cutoff}
+    # Email classification does not depend on cv_summary/target_roles, so only invalidate job verdicts on profile change
+    if data.get("profile_hash") != _profile_hash(profile):
+        return {"jobs": {}, "emails": emails}
+    jobs = {k: v for k, v in (data.get("jobs") or {}).items() if isinstance(v, dict) and v.get("cached_at", "") >= cutoff}
     return {"jobs": jobs, "emails": emails}
 
 
@@ -174,12 +183,12 @@ def _index_by_id(result: list) -> Dict[int, Dict]:
 
 def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]:
     """Calls Gemini Free Tier REST API expecting JSON. Immediately halts on any quota/billing error."""
-    global _LAST_CALL_TS, _HALTED_REASON, _ACTIVE_MODEL, _CONSECUTIVE_5XX_BATCHES
-    if _HALTED_REASON:
+    global _LAST_CALL_TS, _HALTED_REASON, _ACTIVE_MODEL, _CONSECUTIVE_5XX_BATCHES, _TRANSIENT_PAUSE
+    if _HALTED_REASON or _TRANSIENT_PAUSE:
         return None
     if _CONSECUTIVE_5XX_BATCHES >= 2:
-        _HALTED_REASON = "Gemini API returning repeated 5xx/timeout errors (temporary pause for this run)"
-        print(f"[AI] {_HALTED_REASON}; skipping remaining batches to preserve daily free budget.")
+        _TRANSIENT_PAUSE = True
+        print("[AI] Gemini API returning repeated 5xx/timeout errors (temporary pause for this phase); skipping remaining batches to preserve daily free budget.")
         return None
 
     usage = _load_usage()
@@ -390,6 +399,7 @@ def _smart_desc_excerpt(desc: str, max_chars: int = 2000) -> str:
 
 def review_jobs_with_ai(jobs: List[Dict], max_batches: int = 8) -> int:
     """Enriches verified jobs with free-tier Gemini AI checks (location eligibility, language, freelance, fit)."""
+    reset_transient_pause()
     profile = load_profile()
     allow_freelance = bool((profile.get("work_model") or {}).get("allow_freelance", False))
     cache = _load_cache()
@@ -430,7 +440,7 @@ def review_jobs_with_ai(jobs: List[Dict], max_batches: int = 8) -> int:
     reviewed_new = 0
     for b_idx in range(budget):
         batch = uncached[b_idx * JOB_BATCH_SIZE : (b_idx + 1) * JOB_BATCH_SIZE]
-        if not batch or _HALTED_REASON:
+        if not batch or _HALTED_REASON or _TRANSIENT_PAUSE:
             break
 
         items_payload = []
@@ -497,6 +507,7 @@ def review_gmail_messages_with_ai(
     ignored_dates_by_company: Optional[Dict[str, set]] = None,
 ) -> int:
     """Classifies recent uncached Gmail messages using free-tier Gemini."""
+    reset_transient_pause()
     profile = load_profile()
     cand_name = ((profile.get("candidate") or {}).get("name") or "the candidate").strip()
     cache = _load_cache()
@@ -538,7 +549,7 @@ def review_gmail_messages_with_ai(
         budget = min(max_batches, remaining_daily_budget())
         for b_idx in range(budget):
             batch = candidates[b_idx * EMAIL_BATCH_SIZE : (b_idx + 1) * EMAIL_BATCH_SIZE]
-            if not batch or _HALTED_REASON:
+            if not batch or _HALTED_REASON or _TRANSIENT_PAUSE:
                 break
 
             items_payload = []
