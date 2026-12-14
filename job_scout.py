@@ -373,8 +373,32 @@ def extract_jobs_from_gmail_alerts(service, max_age_days: int = 7) -> List[Dict]
 
     query = (
         f"newer_than:{max_age_days}d "
-        f'(from:(jobalerts-noreply@linkedin.com OR jobs-listings@linkedin.com OR infojobs.net OR glassdoor.com OR getmanfred.com OR tecnoempleo.com OR jobfluent.com) '
+        f"(from:(jobalerts-noreply@linkedin.com OR jobs-listings@linkedin.com OR infojobs.net OR glassdoor.com "
+        f"OR indeed.com OR getmanfred.com OR tecnoempleo.com OR jobfluent.com OR welcometothejungle.com "
+        f"OR wellfound.com OR joppy.me OR workable.com OR smartrecruiters.com OR myworkdayjobs.com "
+        f"OR personio.de OR personio.com OR recruitee.com) "
         f'OR subject:("job alert" OR "alerta de empleo" OR "nuevas ofertas" OR "jobs for you"))'
+    )
+    _ALERT_DOMAIN_RULES = (
+        ("infojobs.net/", ("/of-i", "/empleo-", "/oferta"), "InfoJobs"),
+        ("glassdoor.", ("/job-listing/", "/partner/joblisting", "jl="), "Glassdoor"),
+        ("indeed.com/", ("/viewjob", "/rc/clk", "jk="), "Indeed"),
+        ("welcometothejungle.com/", ("/jobs/",), "Welcome to the Jungle"),
+        ("wellfound.com/", ("/jobs/", "/l/"), "Wellfound"),
+        ("joppy.me/", ("/jobs/", "/offer", "/ofertas/"), "Joppy"),
+        ("tecnoempleo.com/", ("/oferta-trabajo/", "-rf-"), "Tecnoempleo"),
+        ("getmanfred.com/ofertas-empleo/", (), "Manfred"),
+        ("jobfluent.com/jobs/", (), "JobFluent"),
+        ("greenhouse.io", (), "Greenhouse"),
+        ("ashbyhq.com", (), "Ashby"),
+        ("lever.co", (), "Lever"),
+        ("teamtailor.com", (), "Teamtailor"),
+        ("workable.com", (), "Workable"),
+        ("smartrecruiters.com", (), "SmartRecruiters"),
+        ("myworkdayjobs.com", (), "Workday"),
+        ("jobs.personio.de", (), "Personio"),
+        ("jobs.personio.com", (), "Personio"),
+        ("recruitee.com", (), "Recruitee"),
     )
     found: Dict[str, Dict] = {}
     try:
@@ -429,19 +453,18 @@ def extract_jobs_from_gmail_alerts(service, max_age_days: int = 7) -> List[Dict]
                             location_desc = meta["description"]
                         else:
                             loc_str = "Unknown location"
-                elif (
-                    any(d in href for d in ("getmanfred.com/ofertas-empleo/", "greenhouse.io", "ashbyhq.com", "lever.co", "teamtailor.com", "jobfluent.com/jobs/"))
-                    or ("tecnoempleo.com/" in href and ("/oferta-trabajo/" in href or "-rf-" in href))
-                ):
-                    url = href.split("?")[0]
-                    if "tecnoempleo.com/" in href:
-                        source = "Tecnoempleo"
-                    elif "jobfluent.com/" in href:
-                        source = "JobFluent"
-                    else:
-                        source = "Job Alert"
                 else:
-                    continue
+                    href_low = href.lower()
+                    matched_source = None
+                    for dom, path_hints, src_label in _ALERT_DOMAIN_RULES:
+                        if dom in href_low and (not path_hints or any(ph in href_low for ph in path_hints)):
+                            matched_source = src_label
+                            break
+                    if not matched_source:
+                        continue
+                    source = matched_source
+                    # Preserve essential ID query params (e.g. Indeed ?jk=, Glassdoor ?jl=) while stripping tracking params
+                    url = normalize_url(href) if source in ("Indeed", "Glassdoor") else href.split("?")[0]
                 if not is_relevant_title(title) or not is_valid_location(loc_str, location_desc, profile):
                     continue
                 if url not in found or (not found[url]["company"] and company):

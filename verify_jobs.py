@@ -342,7 +342,12 @@ def score_job(job: Dict, profile: Optional[Dict] = None) -> Tuple[float, str]:
     mentions_hybrid = bool(re.search(r"\b(hybrid|híbrido|hibrido|híbrida|hibrida)\b", combined))
 
     if in_city and (allow_hybrid or allow_onsite) and not in_blocked:
-        reasons_pos.append(f"Local city match ({(p.get('location') or {}).get('city')})")
+        matched_city = next(
+            (c for c in ([((p.get("location") or {}).get("city") or "").strip()] + list((p.get("location") or {}).get("extra_cities") or []))
+             if c and word_in(str(c), loc_clean)),
+            (p.get("location") or {}).get("city") or "local city",
+        )
+        reasons_pos.append(f"Local city match ({matched_city})")
     elif allow_remote and (explicit_100_remote or trusted_remote):
         if mentions_hybrid and not explicit_100_remote:
             job["needs_check"] = True

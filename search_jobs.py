@@ -39,7 +39,15 @@ from config import (
 )
 from taxonomy import is_tech_profile
 from utils import age_days as _age_days
-from utils import any_word_in, load_json_safe, role_matches, teamtailor_locations, ticjob_company
+from utils import (
+    any_word_in,
+    load_json_safe,
+    parse_workday_posted_on,
+    parse_workday_spec,
+    role_matches,
+    teamtailor_locations,
+    ticjob_company,
+)
 
 if TYPE_CHECKING:  # Playwright is only needed for the optional Spain browser boards
     from playwright.sync_api import Page
@@ -175,22 +183,25 @@ def _fetch_linkedin_html(session: requests.Session, url: str) -> str:
 
 
 def _search_linkedin(session: requests.Session, query: str, lang: str, profile: Dict) -> List[Dict]:
-    """LinkedIn public search (last 3 days: f_TPR=r259200) across profile's locations & work models."""
+    """LinkedIn guest search API (last 3 days: f_TPR=r259200) across profile's locations & work models."""
     jobs = []
     region_re = build_remote_region_regex(profile)
     for location, extra in get_linkedin_locations(profile):
         if _LINKEDIN_STOPPED:
             break
         url = (
-            "https://www.linkedin.com/jobs/search?keywords=" + urllib.parse.quote(query)
-            + "&location=" + urllib.parse.quote(location) + "&f_TPR=r259200" + extra
+            "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search?keywords="
+            + urllib.parse.quote(query)
+            + "&location=" + urllib.parse.quote(location)
+            + "&f_TPR=r259200" + extra + "&start=0"
         )
         try:
             html = _fetch_linkedin_html(session, url)
             if not html:
                 continue
             soup = BeautifulSoup(html, "html.parser")
-            for card in soup.select("ul.jobs-search__results-list li"):
+            cards = soup.select("ul.jobs-search__results-list li") or soup.select("li")
+            for card in cards:
                 a = card.select_one("a.base-card__full-link")
                 if not a or not a.get("href"):
                     continue
@@ -366,6 +377,13 @@ _ATS_DISPLAY_NAMES = {
     "tripledotstudios": "Tripledot Studios",
     "voodoo": "Voodoo",
     "supercell": "Supercell",
+    "rindus": "rindus",
+    "bunq": "bunq",
+    "channable": "Channable",
+    "channelengine": "ChannelEngine",
+    "holded": "Holded",
+    "personio": "Personio",
+    "vivid": "Vivid",
 }
 
 
@@ -378,12 +396,116 @@ def _ats_company_name(slug: str, api_name: str = "") -> str:
     return (slug or "").replace("-", " ").title()
 
 
+def _parse_personio_desc(pos) -> str:
+    parts = []
+    for jd in pos.findall(".//jobDescription"):
+        head = (jd.findtext("name") or "").strip()
+        val = _clean_html_desc(jd.findtext("value") or "")
+        if head and val:
+            parts.append(f"{head}\n{val}")
+        elif val:
+            parts.append(val)
+    emp = (pos.findtext("employmentType") or "").strip()
+    if emp and any(k in emp.lower() for k in ("freelance", "contract", "intern")):
+        parts.insert(0, f"Employment type: {emp}")
+    return "\n\n".join(parts)[:6000]
+
+
+def _fetch_workday_board(
+    entry,
+    profile: Dict,
+    max_age_days: int,
+    search_text: str,
+    local_city_only: bool = False,
+    title_filter=None,
+) -> List[Dict]:
+    """Queries a public Workday CXS board and enriches matching fresh postings via their detail JSON."""
+    spec = parse_workday_spec(entry)
+    if not spec:
+        return []
+    check_title = title_filter or is_relevant_title
+    tenant, wd, site, display_name = spec["tenant"], spec["wd"], spec["site"], spec["name"]
+    base_api = f"https://{tenant}.{wd}.myworkdayjobs.com/wday/cxs/{tenant}/{site}"
+    headers = {**_LINKEDIN_HEADERS, "Accept": "application/json", "Content-Type": "application/json"}
+    out: List[Dict] = []
+    try:
+        r = requests.post(
+            f"{base_api}/jobs",
+            headers=headers,
+            json={"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": search_text},
+            timeout=12,
+        )
+        if r.status_code != 200:
+            return out
+        postings = r.json().get("jobPostings") or []
+        detail_calls = 0
+        for jp in postings:
+            title = (jp.get("title") or "").strip()
+            if not title or not check_title(title):
+                continue
+            age, date_iso = parse_workday_posted_on(jp.get("postedOn"))
+            if age is None or age > max_age_days:
+                continue
+            ext_path = (jp.get("externalPath") or "").strip()
+            if not ext_path or detail_calls >= 10:
+                continue
+            detail_calls += 1
+            info = {}
+            try:
+                rd = requests.get(f"{base_api}{ext_path}", headers=headers, timeout=10)
+                if rd.status_code == 200:
+                    info = rd.json().get("jobPostingInfo") or {}
+            except Exception:
+                info = {}
+            start_date = str(info.get("startDate") or date_iso)[:10]
+            if start_date:
+                sd_age = _age_days(start_date)
+                if sd_age is not None and sd_age > max_age_days:
+                    continue
+            loc_candidates = []
+            primary_loc = (info.get("location") or jp.get("locationsText") or "").strip()
+            if primary_loc:
+                loc_candidates.append(primary_loc)
+            add_locs = info.get("additionalLocations")
+            if isinstance(add_locs, list):
+                for al in add_locs:
+                    if isinstance(al, str) and al.strip():
+                        loc_candidates.append(al.strip())
+            rem_type = (info.get("remoteType") or "").strip()
+            is_true_remote = bool(re.search(r"\bremote\b", rem_type, re.I)) and not bool(
+                re.search(r"\b(?:hybrid|office|on-?site|flexible)\b", rem_type, re.I)
+            )
+            desc_clean = _clean_html_desc(info.get("jobDescription") or "")
+            matched_loc = ""
+            for cand in loc_candidates or [""]:
+                cand_loc = f"{cand} (100% remote)" if (is_true_remote and "remote" not in cand.lower()) else cand
+                if local_city_only:
+                    if location_matches_city(cand_loc, profile):
+                        matched_loc = cand_loc
+                        break
+                elif is_valid_location(cand_loc, desc_clean, profile):
+                    matched_loc = cand_loc
+                    break
+            if not matched_loc:
+                continue
+            job_url = (info.get("externalUrl") or "").strip() or f"https://{tenant}.{wd}.myworkdayjobs.com/{site}{ext_path}"
+            job = _job(title, display_name, matched_loc, job_url, "Workday", "EN")
+            job["date_hint"] = start_date or date_iso
+            if desc_clean:
+                job["description"] = desc_clean
+            out.append(job)
+    except Exception as e:
+        print(f"[workday] {display_name}: {type(e).__name__}")
+    return out
+
+
 def search_ats_boards(max_age_days: int | None = None) -> List[Dict]:
-    """Queries public job-board APIs (Greenhouse / Ashby / Lever / Workable) in parallel."""
+    """Queries public job-board APIs (Greenhouse / Ashby / Lever / Workable / Personio / Recruitee / Workday) in parallel."""
     profile = load_profile()
     if max_age_days is None:
         max_age_days = get_max_age_days(profile)
     region_re = build_remote_region_regex(profile)
+    country_search = ((profile.get("location") or {}).get("country") or "").strip()
     out: List[Dict] = []
     wl = _load_watchlist()
     endpoints = {
@@ -391,17 +513,21 @@ def search_ats_boards(max_age_days: int | None = None) -> List[Dict]:
         "ashby": lambda c: f"https://api.ashbyhq.com/posting-api/job-board/{c}",
         "lever": lambda c: f"https://api.lever.co/v0/postings/{c}?mode=json",
         "workable": lambda c: f"https://apply.workable.com/api/v1/widget/accounts/{c}",
+        "personio": lambda c: f"https://{c if '.' in c else c + '.jobs.personio.de'}/xml",
+        "recruitee": lambda c: f"https://{c}.recruitee.com/api/offers/",
     }
 
-    def _fetch_company(ats: str, c: str) -> List[Dict]:
+    def _fetch_company(ats: str, c) -> List[Dict]:
         found_company: List[Dict] = []
+        if ats == "workday":
+            return _fetch_workday_board(c, profile, max_age_days=max_age_days, search_text=country_search)
         if ats not in endpoints:
             return found_company
         try:
             r = None
             for attempt in range(3):
                 try:
-                    r = requests.get(endpoints[ats](c), timeout=15)
+                    r = requests.get(endpoints[ats](c), headers={"User-Agent": _LINKEDIN_HEADERS["User-Agent"]}, timeout=15)
                     break
                 except (requests.Timeout, requests.ConnectionError):
                     if attempt == 2:
@@ -409,8 +535,70 @@ def search_ats_boards(max_age_days: int | None = None) -> List[Dict]:
                     time.sleep(1.5 * (attempt + 1))
             if r.status_code != 200:
                 return found_company
+            if ats == "personio":
+                if "<position>" not in r.text[:2000]:
+                    return found_company
+                host = c if "." in c else f"{c}.jobs.personio.de"
+                comp_display = _ats_company_name(host.split(".")[0])
+                root = ET.fromstring(r.content)
+                for pos in root.findall(".//position"):
+                    title = (pos.findtext("name") or "").strip()
+                    posted = (pos.findtext("createdAt") or "").strip()
+                    age = _age_days(posted) if posted else None
+                    if age is None or age > max_age_days or not is_relevant_title(title):
+                        continue
+                    offices = [el.text.strip() for el in pos.findall("office") if el.text and el.text.strip()]
+                    offices.extend(
+                        el.text.strip()
+                        for el in pos.findall(".//additionalOffices/office")
+                        if el.text and el.text.strip() and el.text.strip() not in offices
+                    )
+                    desc_clean = _parse_personio_desc(pos)
+                    matched_loc = ""
+                    for off in offices or [""]:
+                        if is_valid_location(off, desc_clean, profile):
+                            matched_loc = off
+                            break
+                    if not matched_loc:
+                        continue
+                    url = (pos.findtext("applyUrl") or "").strip() or f"https://{host}/job/{(pos.findtext('id') or '').strip()}"
+                    job = _job(title, comp_display, matched_loc, url, "Personio", "EN")
+                    job["date_hint"] = posted[:10]
+                    if desc_clean:
+                        job["description"] = desc_clean
+                    found_company.append(job)
+                return found_company
             data = r.json()
             api_comp_name = ""
+            if ats == "recruitee":
+                for o in data.get("offers", []):
+                    title = (o.get("title") or "").strip()
+                    posted = (o.get("published_at") or o.get("created_at") or "").strip()
+                    age = _age_days(posted) if posted else None
+                    if age is None or age > max_age_days or not is_relevant_title(title):
+                        continue
+                    loc_raw = (o.get("location") or f"{o.get('city') or ''}, {o.get('country') or ''}".strip(", ")).strip()
+                    if o.get("remote"):
+                        if loc_raw.lower() in ("", "remote", "remote job"):
+                            country_r = (o.get("country") or "").strip()
+                            loc = f"{country_r} (100% remote)" if country_r else "Worldwide (100% remote)"
+                        elif "remote" not in loc_raw.lower():
+                            loc = f"{loc_raw} (100% remote)"
+                        else:
+                            loc = loc_raw
+                    else:
+                        loc = loc_raw
+                    desc_clean = _clean_html_desc("\n".join(filter(None, [o.get("description"), o.get("requirements")])))
+                    if not is_valid_location(loc, desc_clean, profile):
+                        continue
+                    url = (o.get("careers_url") or o.get("careers_apply_url") or "").strip()
+                    comp_display = _ats_company_name(c, (o.get("company_name") or "").strip())
+                    job = _job(title, comp_display, loc, url, "Recruitee", "EN")
+                    job["date_hint"] = posted[:10]
+                    if desc_clean:
+                        job["description"] = desc_clean
+                    found_company.append(job)
+                return found_company
             if ats == "greenhouse":
                 items = [
                     (j["title"], j.get("location", {}).get("name", ""), j["absolute_url"],
@@ -687,7 +875,137 @@ def search_remote_feeds(max_age_days: int | None = None) -> List[Dict]:
     except Exception as e:
         print(f"[RealWorkFromAnywhere]: {e}")
 
-    # 7. European remote platforms (when profile includes Europe/EU/EMEA/Worldwide)
+    # 7. Himalayas Public JSON API (20 per page, up to 5 newest pages)
+    try:
+        for offset in range(0, 100, 20):
+            r = requests.get(f"https://himalayas.app/jobs/api?limit=20&offset={offset}", headers=headers, timeout=12)
+            if r.status_code != 200:
+                break
+            h_jobs = r.json().get("jobs", [])
+            if not h_jobs:
+                break
+            hit_old = False
+            for j in h_jobs:
+                pub = j.get("pubDate")
+                try:
+                    posted = datetime.datetime.fromtimestamp(int(pub), tz=datetime.timezone.utc).isoformat() if pub else ""
+                except (ValueError, TypeError, OSError):
+                    posted = ""
+                age = _age_days(posted) if posted else None
+                if age is None:
+                    continue
+                if age > max_age_days:
+                    hit_old = True
+                    continue
+                title = (j.get("title") or "").strip()
+                if not is_relevant_title(title):
+                    continue
+                loc_list = [str(x).strip() for x in (j.get("locationRestrictions") or []) if str(x).strip()]
+                loc_raw = ", ".join(loc_list) if loc_list else "Worldwide"
+                if not region_re.search(loc_raw):
+                    continue
+                loc = f"{loc_raw} (100% remote)"
+                desc_parts = []
+                min_s, max_s, curr = j.get("minSalary"), j.get("maxSalary"), (j.get("currency") or "").strip()
+                if min_s or max_s:
+                    desc_parts.append(f"Salary: {curr} {min_s or ''} - {max_s or ''}".strip())
+                emp_t = (j.get("employmentType") or "").strip()
+                if emp_t:
+                    desc_parts.append(f"Employment type: {emp_t}")
+                raw_body = _clean_html_desc(j.get("description") or j.get("excerpt") or "")
+                if raw_body:
+                    desc_parts.append(raw_body)
+                url = (j.get("guid") or (j.get("applicationLink") or "").split("?")[0]).strip()
+                if not url:
+                    continue
+                job = _job(title, j.get("companyName", ""), loc, url, "Himalayas", "EN")
+                job["date_hint"] = posted[:10]
+                job["description"] = "\n".join(desc_parts)[:6000]
+                out.append(job)
+            if hit_old:
+                break
+    except Exception as e:
+        print(f"[Himalayas]: {type(e).__name__}")
+
+    # 8. Hacker News "Who is hiring?" monthly thread via public Algolia API (tech profiles only)
+    if is_tech_profile(profile):
+        try:
+            rs = requests.get(
+                "https://hn.algolia.com/api/v1/search_by_date",
+                params={"query": "Ask HN: Who is hiring?", "tags": "story,author_whoishiring", "hitsPerPage": 1},
+                headers=headers,
+                timeout=12,
+            )
+            hits = rs.json().get("hits", []) if rs.status_code == 200 else []
+            if hits:
+                sid = hits[0].get("objectID")
+                ri = requests.get(f"https://hn.algolia.com/api/v1/items/{sid}", headers=headers, timeout=15)
+                if ri.status_code == 200:
+                    _hn_loc_re = re.compile(
+                        r"\b(?:remote|onsite|on-?site|hybrid|worldwide|global|europe|eu|emea|spain|uk|us|usa|canada|cet|utc|est|pst)\b",
+                        re.I,
+                    )
+                    _us_only_re = re.compile(
+                        r"\b(?:us\s+only|u\.s\.\s+only|united\s+states\s+only|us\s+residents?\s+only|"
+                        r"us\s+citizens?\s+only|must\s+be\s+(?:located|based)\s+in\s+the\s+us)\b",
+                        re.I,
+                    )
+                    allows_us = bool(region_re.search("United States"))
+                    for c in ri.json().get("children") or []:
+                        raw_html = c.get("text") or ""
+                        if not raw_html:
+                            continue
+                        posted = c.get("created_at") or ""
+                        age = _age_days(posted) if posted else None
+                        if age is None or age > max_age_days:
+                            continue
+                        # First line before <p> holds the standard "Company | Role | Location | ..." header
+                        head_html = re.split(r"<p>", raw_html, maxsplit=1, flags=re.I)[0]
+                        header = BeautifulSoup(head_html, "html.parser").get_text(" ", strip=True)
+                        if "|" not in header:
+                            continue
+                        parts = [p.strip() for p in header.split("|") if p.strip()]
+                        if len(parts) < 2:
+                            continue
+                        company = parts[0][:80]
+                        loc_parts = [p for p in parts[1:] if _hn_loc_re.search(p)]
+                        role_parts = [p for p in parts[1:] if p not in loc_parts]
+                        title = next((p for p in role_parts if is_relevant_title(p)), "")
+                        if not title:
+                            title = next((p for p in parts[1:] if is_relevant_title(p)), "")
+                        if not title:
+                            continue
+                        loc_raw = ", ".join(loc_parts) if loc_parts else ""
+                        if not loc_raw and not location_matches_city(header, profile):
+                            continue
+                        if title_targets_foreign_country(loc_raw or header, profile):
+                            continue
+                        desc = _clean_html_desc(raw_html)
+                        if not allows_us and _us_only_re.search(desc):
+                            continue
+                        loc_str = loc_raw or header[:80]
+                        if re.search(r"\bremote\b", loc_str, re.I) and "(100% remote)" not in loc_str.lower():
+                            if not region_re.search(loc_str):
+                                # Bare "REMOTE" with no region: treat as remote only if description doesn't restrict to a foreign country
+                                if re.fullmatch(r"[\s,/\-()]*remote[\s,/\-()]*", loc_str, re.I):
+                                    loc_str = "Worldwide (100% remote)"
+                                else:
+                                    continue
+                            else:
+                                loc_str = f"{loc_str} (100% remote)"
+                        if not is_valid_location(loc_str, desc, profile):
+                            continue
+                        cid = c.get("id")
+                        if not cid:
+                            continue
+                        job = _job(title[:120], company, loc_str[:120], f"https://news.ycombinator.com/item?id={cid}", "Hacker News", "EN")
+                        job["date_hint"] = posted[:10]
+                        job["description"] = desc
+                        out.append(job)
+        except Exception as e:
+            print(f"[Hacker News]: {type(e).__name__}")
+
+    # 9. European remote platforms (when profile includes Europe/EU/EMEA/Worldwide)
     if _wants_eu_feeds(profile):
         # Arbeitnow
         try:
@@ -1002,8 +1320,8 @@ def search_jobs() -> List[Dict]:
 
     # 3. Direct ATS boards, remote JSON/RSS feeds, and local company boards
     for name, fn in (
-        ("ATS boards (Greenhouse/Ashby/Lever/Workable)", search_ats_boards),
-        ("Remote feeds (Remotive/RemoteOK/Jobicy/WWR/...)", search_remote_feeds),
+        ("ATS boards (Greenhouse/Ashby/Lever/Workable/Personio/Recruitee/Workday)", search_ats_boards),
+        ("Remote feeds (Remotive/RemoteOK/Jobicy/WWR/Himalayas/HN/...)", search_remote_feeds),
         ("Local company feeds (Teamtailor/SmartRecruiters)", search_local_company_feeds),
     ):
         print(f"[Search] Querying {name}...")

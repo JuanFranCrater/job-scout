@@ -194,5 +194,32 @@
   ],
   "workable": [
     "codurance"
+  ],
+  "personio": [
+    "personio",
+    "rindus",
+    "vivid"
+  ],
+  "recruitee": [
+    "bunq",
+    "channable",
+    "channelengine",
+    "holded"
+  ],
+  "workday": [
+    "accenture|wd103|AccentureCareers|Accenture",
+    "adobe|wd5|external_experienced|Adobe",
+    "autodesk|wd1|Ext|Autodesk",
+    "cisco|wd5|Cisco_Careers|Cisco",
+    "hp|wd5|ExternalCareerSite|HP",
+    "intel|wd1|External|Intel",
+    "mastercard|wd1|CorporateCareers|Mastercard",
+    "nvidia|wd5|NVIDIAExternalCareerSite|Nvidia",
+    "paypal|wd1|jobs|PayPal",
+    "philips|wd3|jobs-and-careers|Philips",
+    "redhat|wd5|jobs|Red Hat",
+    "salesforce|wd12|External_Career_Site|Salesforce",
+    "santander|wd3|SantanderCareers|Santander",
+    "workday|wd5|Workday|Workday"
   ]
 }

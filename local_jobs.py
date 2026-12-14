@@ -445,6 +445,54 @@ def _fetch_company(ats: str, slug: str, profile: Dict) -> List[Dict]:
                     comp_name = (slug.split(".")[-2] if "." in slug else slug).title()
                     found.append(_job(title, comp_name, locs or city, (item.findtext("link") or "").strip(),
                                       "Teamtailor", "EN", posted, _clean_html(item.findtext("description") or "")))
+        elif ats == "personio":
+            host = slug if "." in slug else f"{slug}.jobs.personio.de"
+            r = requests.get(f"https://{host}/xml", headers=HEADERS, timeout=20)
+            if r.status_code != 200 or "<position>" not in r.text[:2000]:
+                return found
+            comp_name = host.split(".")[0].replace("-", " ").title()
+            for pos in ET.fromstring(r.content).findall(".//position"):
+                title = (pos.findtext("name") or "").strip()
+                posted = (pos.findtext("createdAt") or "").strip()
+                offices = [el.text.strip() for el in pos.findall("office") if el.text and el.text.strip()]
+                offices.extend(
+                    el.text.strip()
+                    for el in pos.findall(".//additionalOffices/office")
+                    if el.text and el.text.strip() and el.text.strip() not in offices
+                )
+                matched_off = next((off for off in offices if _in_local_city(off, profile, title)), "")
+                if matched_off and _is_local_relevant_title(title, profile) and (_age_days(posted) or 0) <= MAX_AGE_DAYS_ATS:
+                    url = (pos.findtext("applyUrl") or "").strip() or f"https://{host}/job/{(pos.findtext('id') or '').strip()}"
+                    desc_parts = [_clean_html(jd.findtext("value") or "") for jd in pos.findall(".//jobDescription")]
+                    found.append(_job(title, comp_name, matched_off, url, "Personio", "EN", posted, "\n\n".join(filter(None, desc_parts))[:4000]))
+        elif ats == "recruitee":
+            r = requests.get(f"https://{slug}.recruitee.com/api/offers/", headers=HEADERS, timeout=20)
+            if r.status_code != 200:
+                return found
+            for o in r.json().get("offers", []):
+                title = (o.get("title") or "").strip()
+                posted = (o.get("published_at") or o.get("created_at") or "").strip()
+                loc = (o.get("location") or f"{o.get('city') or ''}, {o.get('country') or ''}".strip(", ")).strip()
+                if _in_local_city(loc, profile, title) and _is_local_relevant_title(title, profile) and (_age_days(posted) or 0) <= MAX_AGE_DAYS_ATS:
+                    comp_name = (o.get("company_name") or slug).strip()
+                    url = (o.get("careers_url") or o.get("careers_apply_url") or "").strip()
+                    desc = _clean_html("\n".join(filter(None, [o.get("description"), o.get("requirements")])))
+                    found.append(_job(title, comp_name, loc, url, "Recruitee", "EN", posted, desc))
+        elif ats == "workday":
+            from search_jobs import _fetch_workday_board
+            for target_city in get_target_cities(profile) or [city]:
+                if not target_city:
+                    continue
+                for j in _fetch_workday_board(
+                    slug,
+                    profile,
+                    max_age_days=MAX_AGE_DAYS_ATS,
+                    search_text=target_city,
+                    local_city_only=True,
+                    title_filter=lambda t: _is_local_relevant_title(t, profile),
+                ):
+                    if _in_local_city(j["location"], profile, j["title"]):
+                        found.append(j)
     except Exception as e:
         print(f"[Local][{ats}] {slug}: {e}")
     return found

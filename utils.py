@@ -258,12 +258,55 @@ def age_days(iso: Optional[str]) -> Optional[int]:
     if not iso:
         return None
     try:
-        d = datetime.datetime.fromisoformat(str(iso).strip().replace("Z", "+00:00"))
+        cleaned = str(iso).strip()
+        if cleaned.endswith(" UTC"):
+            cleaned = cleaned[:-4] + "+00:00"
+        d = datetime.datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
         if d.tzinfo is None:
             d = d.replace(tzinfo=datetime.timezone.utc)
         return (datetime.datetime.now(datetime.timezone.utc) - d.astimezone(datetime.timezone.utc)).days
     except (ValueError, TypeError):
         return None
+
+
+def parse_workday_posted_on(text: Optional[str]) -> tuple:
+    """Parses Workday relative strings ('Posted Today', 'Posted Yesterday', 'Posted 5 Days Ago',
+    'Posted 30+ Days Ago') into (age_days, YYYY-MM-DD)."""
+    raw = (text or "").strip().lower()
+    today = datetime.date.today()
+    if not raw:
+        return None, ""
+    if "today" in raw:
+        return 0, today.isoformat()
+    if "yesterday" in raw:
+        return 1, (today - datetime.timedelta(days=1)).isoformat()
+    m = re.search(r"(\d+)\s*\+?\s*days?\s+ago", raw)
+    if m:
+        days = int(m.group(1))
+        if "+" in m.group(0):
+            days += 1
+        return days, (today - datetime.timedelta(days=days)).isoformat()
+    return None, ""
+
+
+def parse_workday_spec(entry) -> Optional[dict]:
+    """Normalizes a Workday board entry ('tenant|wdX|site|DisplayName' or dict) into a spec dict."""
+    if isinstance(entry, dict):
+        tenant = (entry.get("tenant") or "").strip()
+        wd = (entry.get("wd") or "").strip()
+        site = (entry.get("site") or "").strip()
+        name = (entry.get("name") or tenant).strip()
+    elif isinstance(entry, str):
+        parts = [p.strip() for p in entry.split("|")]
+        if len(parts) < 3:
+            return None
+        tenant, wd, site = parts[0], parts[1], parts[2]
+        name = parts[3] if len(parts) >= 4 and parts[3] else tenant.replace("-", " ").title()
+    else:
+        return None
+    if not (tenant and wd and site):
+        return None
+    return {"tenant": tenant, "wd": wd, "site": site, "name": name}
 
 
 _TRACKING_PARAMS = {"trk", "trackingid", "refid", "gh_src", "source", "src", "ref", "lever-source", "lever-origin",
