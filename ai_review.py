@@ -223,8 +223,14 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
     }
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
     transient_failures = 0
+    saw_404_only = True
 
-    for try_model in models_to_try:
+    def _refund_unserved_request():
+        """Refunds the pre-counted local slot only when the server explicitly returned 404/5xx without serving."""
+        usage["requests"] = max(0, int(usage.get("requests", 0)) - 1)
+        _save_usage(usage)
+
+    for idx_m, try_model in enumerate(models_to_try):
         # Count (and persist) BEFORE sending, so a crash or timeout can never undercount
         usage["requests"] += 1
         if usage["requests"] > MAX_DAILY_REQUESTS or not _save_usage(usage):
@@ -235,20 +241,25 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
             _LAST_CALL_TS = time.time()
             r = requests.post(url, headers=headers, json=payload, timeout=45)
         except requests.Timeout as e:
+            saw_404_only = False
             transient_failures += 1
-            if transient_failures >= 3 or usage["requests"] >= MAX_DAILY_REQUESTS:
+            if idx_m + 1 >= len(models_to_try) or usage["requests"] >= MAX_DAILY_REQUESTS:
                 _CONSECUTIVE_5XX_BATCHES += 1
                 print(f"[AI] Network error ({type(e).__name__}) on {try_model}. Skipping batch.")
                 return None
             print(f"[AI] {try_model} timed out ({type(e).__name__}); trying next free-tier model...")
-            time.sleep(3.0)
+            time.sleep(min(6.0, 2.0 + 1.5 * transient_failures))
             continue
         except requests.RequestException as e:
+            saw_404_only = False
             print(f"[AI] Network error ({type(e).__name__}). Skipping batch.")
             return None
 
         if r.status_code == 404:
+            _refund_unserved_request()
             continue
+
+        saw_404_only = False
 
         if r.status_code in (400, 401, 403, 429):
             body_low = r.text.lower()
@@ -259,13 +270,14 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
             return None
 
         if r.status_code in (500, 502, 503, 504):
+            _refund_unserved_request()
             transient_failures += 1
-            if transient_failures >= 3 or usage["requests"] >= MAX_DAILY_REQUESTS:
+            if idx_m + 1 >= len(models_to_try) or usage["requests"] >= MAX_DAILY_REQUESTS:
                 _CONSECUTIVE_5XX_BATCHES += 1
                 print(f"[AI] Unexpected HTTP {r.status_code} on {try_model}. Skipping batch.")
                 return None
             print(f"[AI] {try_model} returned HTTP {r.status_code} (transient); trying next free-tier model...")
-            time.sleep(3.0)
+            time.sleep(min(6.0, 2.0 + 1.5 * transient_failures))
             continue
 
         if r.status_code != 200:
@@ -284,8 +296,12 @@ def _call_gemini_json(prompt: str, api_key: str, model: str) -> Optional[object]
             print(f"[AI] JSON parse error ({type(e).__name__}). Skipping batch.")
             return None
 
-    _HALTED_REASON = "No whitelisted free-tier Gemini model responded"
-    print(f"[AI Guardrail] {_HALTED_REASON}.")
+    if saw_404_only:
+        _HALTED_REASON = "No whitelisted free-tier Gemini model responded"
+        print(f"[AI Guardrail] {_HALTED_REASON}.")
+    else:
+        _CONSECUTIVE_5XX_BATCHES += 1
+        print("[AI] All whitelisted free-tier models returned transient errors. Skipping batch.")
     return None
 
 
@@ -724,13 +740,27 @@ if __name__ == "__main__":
         m = re.match(r"window\.JOB_SCOUT_DATA = (.*);\s*$", raw, re.S)
         if m:
             data = json.loads(m.group(1))
-            review_jobs_with_ai(data.get("jobs", []))
-            review_jobs_with_ai(data.get("local_jobs", []), max_batches=2)
+            from config import get_min_match_score
+            prof = load_profile()
+            min_s = get_min_match_score(prof)
+            allow_fl = bool((prof.get("work_model") or {}).get("allow_freelance", False))
+            jobs_list = data.get("jobs", [])
+            local_list = data.get("local_jobs", [])
+            review_jobs_with_ai(jobs_list)
+            review_jobs_with_ai(local_list, max_batches=2)
+            data["jobs"] = [
+                j for j in jobs_list
+                if j.get("ai_ineligible") or ((allow_fl or not j.get("is_freelance", False)) and float(j.get("match_score", 0)) >= min_s)
+            ]
+            data["local_jobs"] = [
+                j for j in local_list
+                if j.get("ai_ineligible") or ((allow_fl or not j.get("is_freelance", False)) and float(j.get("match_score", 0)) >= min_s)
+            ]
             if tracker:
                 data["tracker"] = list(tracker.values())
             atomic_write_text(
                 DATA_JS_FILE,
                 "window.JOB_SCOUT_DATA = " + json.dumps(data, indent=2, ensure_ascii=False) + ";\n",
             )
-            generate_daily_report(tracker, data.get("jobs", []))
+            generate_daily_report(tracker, data.get("jobs", []), data.get("local_jobs", []))
             print("[AI Review] Updated data.js and daily_jobs.md.")

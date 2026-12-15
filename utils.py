@@ -169,8 +169,36 @@ def _dedup_company_norm(company: str) -> str:
     return re.sub(r"\W+", "", cleaned.lower())
 
 
+_TITLE_DEDUP_NOISE = {
+    "100", "remoto", "remote", "teletrabajo", "hybrid", "hibrido", "hibrida",
+    "presencial", "onsite",
+    "en", "de", "del", "la", "el", "las", "los", "con", "para", "and", "for",
+    "the", "with", "powered", "development", "sector", "proyectos", "proyecto",
+}
+_TITLE_DEDUP_SYNONYMS = {
+    "ia": "ai",
+    "generativa": "genai",
+    "desarrollador": "developer",
+    "desarrolladora": "developer",
+    "ingeniero": "engineer",
+    "ingeniera": "engineer",
+    "arquitecto": "architect",
+    "arquitecta": "architect",
+}
+
+
 def _title_dedup_tokens(title: str) -> set:
-    return {t for t in re.findall(r"[a-z0-9]+", (title or "").lower()) if len(t) >= 2}
+    import unicodedata
+    norm = "".join(ch for ch in unicodedata.normalize("NFKD", (title or "").lower()) if not unicodedata.combining(ch))
+    out = set()
+    for t in re.findall(r"[a-z0-9]+", norm):
+        if len(t) < 2:
+            continue
+        t = _TITLE_DEDUP_SYNONYMS.get(t, t)
+        if t in _TITLE_DEDUP_NOISE:
+            continue
+        out.add(t)
+    return out
 
 
 def dedup_company_title(jobs: list) -> list:
@@ -196,7 +224,8 @@ def dedup_company_title(jobs: list) -> list:
                 if len(toks) >= 3 and len(prev_toks) >= 3:
                     inter = len(toks & prev_toks)
                     union = len(toks | prev_toks)
-                    if (toks.issubset(prev_toks) or prev_toks.issubset(toks)) and inter / union >= 0.75:
+                    ratio = inter / union
+                    if ratio >= 0.72 or ((toks.issubset(prev_toks) or prev_toks.issubset(toks)) and ratio >= 0.65):
                         is_fuzzy_dup = True
                         break
             if is_fuzzy_dup:

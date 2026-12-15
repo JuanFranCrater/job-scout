@@ -47,8 +47,12 @@ SEEN_URLS_FILE = ROOT / "seen_urls.json"
 # Note: bare Spanish "autónomo" is intentionally excluded here because "perfil autónomo" /
 # "equipo autónomo" means self-directed, not freelance — only contractual forms qualify.
 FREELANCE_PATTERNS = re.compile(
-    r"\b(?:freelancer\s+(?:needed|wanted|position|role)|freelance\s+(?:role|position|contract|basis|opportunity|project|consultant)|"
-    r"this\s+is\s+a\s+freelance|(?:contrato|modalidad|alta|facturar|r[eé]gimen|como|relaci[oó]n)\s+(?:de\s+)?aut[oó]nomos?|"
+    r"\b(?:freelancer\s+(?:needed|wanted|position|role)|"
+    r"freelance\s+(?:role|position|contract|basis|opportunity|project|consultant|from|engagement|work|engineer|developer)|"
+    r"(?:part[- ]?time|full[- ]?time)\s+freelance|this\s+is\s+a\s+freelance|"
+    r"(?:employment|job)\s+type\s*:\s*(?:contractor|freelance(?:r)?)|"
+    r"paid\s+per\s+(?:accepted\s+)?task|"
+    r"(?:contrato|modalidad|alta|facturar|r[eé]gimen|como|relaci[oó]n)\s+(?:de\s+)?aut[oó]nomos?|"
     r"freelance\s*[/\-]\s*aut[oó]nomo|aut[oó]nomo\s*[/\-]\s*freelance|b2b\s+contract|contractor\s+role|"
     r"independent\s+contractor|contrato\s+mercantil|por\s+cuenta\s+propia|c2c|1099|"
     r"commission-only|commission\s+only)\b",
@@ -60,6 +64,8 @@ FREELANCE_SOURCES = {"freelancermap", "toptal", "malt"}
 FREELANCE_COMPANIES = {
     "lemon.io", "toptal", "freelancermap b2b", "turing", "gun.io",
     "proxify", "proxify ab", "andela", "bairesdev", "crossover", "flexiple",
+    "micro1", "outlier", "outlier.ai", "dataannotation", "dataannotation.tech",
+    "mercor", "alignerr", "remotasks", "invisible technologies", "mindrift", "stellar ai",
 }
 _STAFFING_AGENCY_KEYS = {
     "hays", "alten", "jobgether", "michaelpage", "robertwalters", "randstad",
@@ -153,7 +159,13 @@ def is_freelance_offer(job: Dict) -> bool:
     title_loc = f"{job.get('title', '')} {job.get('location', '')}"
     if FREELANCE_TITLE_PATTERNS.search(title_loc):
         return True
-    return bool(FREELANCE_PATTERNS.search(f"{title_loc} {job.get('description', '')}"))
+    desc_clean = re.sub(
+        r"employment\s+or\s+(?:an?\s+)?independent\s+contractor(?:\s+role)?",
+        "",
+        job.get("description", "") or "",
+        flags=re.IGNORECASE,
+    )
+    return bool(FREELANCE_PATTERNS.search(f"{title_loc} {desc_clean}"))
 
 
 def already_in_tracker(company: str, tracker: Dict[str, Dict], role: str = "") -> bool:
@@ -308,9 +320,29 @@ def score_job(job: Dict, profile: Optional[Dict] = None) -> Tuple[float, str]:
         score = 5.0
         reasons_pos.append("General alignment")
 
-    # 2. Core & bonus skill matches (whole words, so "ai" never matches "email")
-    core_hits = [s for s in (targ.get("core_skills") or []) if s and word_in(str(s), combined)]
-    bonus_hits = [s for s in (targ.get("bonus_skills") or []) if s and word_in(str(s), combined)]
+    # 2. Core & bonus skill matches (whole words, with disambiguation for ambiguous/boilerplate terms)
+    _has_android_ctx = any(
+        word_in(k, combined) for k in ("kotlin", "jetpack", "jetpack compose", "coroutines", "hilt", "androidx", "android sdk", "gradle")
+    )
+    _has_ios_ctx = any(word_in(k, combined) for k in ("swift", "swiftui", "uikit", "xcode", "cocoapods"))
+
+    def _skill_matches(skill: str) -> bool:
+        sl = str(skill or "").strip().lower()
+        if not sl or not word_in(sl, combined):
+            return False
+        if sl == "room":
+            return bool(
+                re.search(r"\b(?:room\s+(?:db|database|persistence)|androidx\.room)\b", combined)
+                or (_has_android_ctx and word_in("room", combined))
+            )
+        if sl == "android" and category != primary and not word_in("android", title):
+            return _has_android_ctx
+        if sl == "ios" and category != primary and not word_in("ios", title):
+            return _has_ios_ctx
+        return True
+
+    core_hits = [s for s in (targ.get("core_skills") or []) if s and _skill_matches(s)]
+    bonus_hits = [s for s in (targ.get("bonus_skills") or []) if s and _skill_matches(s)]
     if core_hits:
         boost = min(2.0, 0.35 * len(core_hits))
         score += boost
@@ -407,16 +439,15 @@ _SALARY_HINT_RE = re.compile(
     r"sueldo|remuneraci[oó]n|gross|brut[oa]s?|annual(?:ly)?|anual(?:es)?|per\s+year|/\s*(?:yr|year|a[ñn]o))\b",
     re.IGNORECASE,
 )
+_SAL_NUM = r"(?:\d{2,3}(?:[.,]\d{3})+|\d{2,3}(?:[.,]\d)?\s?[kK]\b|[1-9]\d{4,5}\b)"
+_SAL_CUR_PRE = r"(?:[€$£]\s?|(?:EUR|USD|GBP)\s+)"
+_SAL_CUR_POST = r"(?:\s?(?:€|(?:EUR|USD|GBP)\b))"
 _SALARY_AMOUNT_RE = re.compile(
-    r"(?:"
-    r"[€$£]\s?\d{2,3}(?:[.,]\d{3})+|[€$£]\s?\d{2,3}(?:[.,]\d)?\s?[kK]\b|[€$£]\s?[1-9]\d{4,5}\b|"
-    r"\d{2,3}(?:[.,]\d{3})+\s?(?:€|(?:EUR|USD|GBP)\b)|\d{2,3}(?:[.,]\d)?\s?[kK]\s?(?:€|(?:EUR|USD|GBP)\b)|"
-    r"[1-9]\d{4,5}\s?(?:€|(?:EUR|USD|GBP)\b)"
-    r")"
-    r"(?:\s*(?:[-–]|to|and|y|a)\s*"
-    r"(?:[€$£]\s?\d{2,3}(?:[.,]\d{3})+|[€$£]\s?\d{2,3}(?:[.,]\d)?\s?[kK]\b|[€$£]\s?[1-9]\d{4,5}\b|"
-    r"\d{2,3}(?:[.,]\d{3})+\s?(?:€|(?:EUR|USD|GBP)\b)?|\d{2,3}(?:[.,]\d)?\s?[kK]\s?(?:€|(?:EUR|USD|GBP)\b)?|"
-    r"[1-9]\d{4,5}\s?(?:€|(?:EUR|USD|GBP)\b)?))?",
+    rf"(?:"
+    rf"{_SAL_CUR_PRE}{_SAL_NUM}(?:\s*(?:[-–]|to|and|y|a)\s*(?:{_SAL_CUR_PRE})?{_SAL_NUM})?|"
+    rf"{_SAL_NUM}\s*(?:[-–]|to|and|y|a)\s*{_SAL_NUM}{_SAL_CUR_POST}|"
+    rf"{_SAL_NUM}{_SAL_CUR_POST}(?:\s*(?:[-–]|to|and|y|a)\s*{_SAL_NUM}(?:{_SAL_CUR_POST})?)?"
+    rf")",
     re.IGNORECASE,
 )
 
@@ -425,12 +456,14 @@ def _salary(text: str) -> str:
     """Extracts an annual salary/range while ignoring funding, valuation, ARR, and revenue figures."""
     if not text:
         return "Not listed"
+    # Normalize template brackets around salary figures (e.g. "entre [44.000] y [48.000] €")
+    norm_text = re.sub(r"\[(\d[\d.,]*)\]", r"\1", text)
     best = None
-    for m in _SALARY_AMOUNT_RE.finditer(text):
-        after = text[m.end() : m.end() + 20]
+    for m in _SALARY_AMOUNT_RE.finditer(norm_text):
+        after = norm_text[m.end() : m.end() + 20]
         if re.match(r"\s*(?:[mMbB]\b|million|billion|millones|mil\s+millones|\+?\s*(?:m|b)\b)", after, re.I):
             continue
-        ctx = text[max(0, m.start() - 60) : min(len(text), m.end() + 60)]
+        ctx = norm_text[max(0, m.start() - 60) : min(len(norm_text), m.end() + 60)]
         has_sal_hint = bool(_SALARY_HINT_RE.search(ctx))
         if _FUNDING_CONTEXT_RE.search(ctx) and not has_sal_hint:
             continue
@@ -703,6 +736,17 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 description=description or job.get("description", ""),
             )
             annotate(job, tech=is_tech_profile(profile))
+            if (profile.get("targeting") or {}).get("exclude_senior_generic_product", False):
+                t_low = (job.get("title") or "").lower()
+                if (
+                    job.get("tags") == ["Product"]
+                    and job.get("level") == "Senior"
+                    and any_word_in(("product owner", "product manager"), t_low)
+                    and not any_word_in(("technical", "técnico", "tecnico", "ai", "ia", "mobile", "android", "ios"), t_low)
+                ):
+                    print("    -> rejected: senior generic Product role (exclude_senior_generic_product)")
+                    stats["low"] = stats.get("low", 0) + 1
+                    continue
             job["language"] = guess_language(job.get("title", ""), job.get("description", ""))
             job["category"] = classify_job_category(job, profile)
             job["countries"] = detect_countries(job)
@@ -750,6 +794,18 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
             review_jobs_with_ai(verified)
         except Exception as e:
             print(f"[AI Review] skipped due to error: {e}")
+
+    before_prune = len(verified)
+    verified = [
+        j for j in verified
+        if j.get("ai_ineligible")
+        or ((allow_freelance or not j.get("is_freelance", False)) and float(j.get("match_score", 0)) >= min_score)
+    ]
+    pruned = before_prune - len(verified)
+    if pruned:
+        print(f"[Verify] Pruned {pruned} post-AI low-score/disqualified job(s) (< {min_score:.1f} or freelance)")
+        stats["low"] = stats.get("low", 0) + pruned
+        stats["ok"] = max(0, stats["ok"] - pruned)
 
     print(f"[Verify] Summary: {stats}")
     print(f"[Verification Complete] {len(verified)}/{len(jobs)} jobs verified")

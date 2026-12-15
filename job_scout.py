@@ -155,11 +155,16 @@ _GDPR_RETENTION_PHRASES = (
 _NON_COMPANY_EMAIL_DOMAINS = {
     "gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "live.com",
     "yahoo.com", "icloud.com", "me.com", "proton.me", "protonmail.com",
-    "ashbyhq.com", "greenhouse-mail.io", "us.greenhouse-mail.io", "eu.greenhouse-mail.io",
-    "lever.co", "hire.lever.co", "teamtailor-mail.com", "smartrecruiters.com",
-    "workablemail.com", "linkedin.com", "indeed.com", "infojobs.net",
-    "recruitee-inbox.com", "ats.bizneo.com", "bizneo.com", "career.datagroup.de",
-    "softgarden.io", "jobgether.com", "match.jobgether.com",
+    "ashbyhq.com", "ashby.com", "greenhouse.io", "greenhouse-mail.io",
+    "us.greenhouse-mail.io", "eu.greenhouse-mail.io",
+    "lever.co", "hire.lever.co", "teamtailor.com", "teamtailor-mail.com",
+    "smartrecruiters.com", "workable.com", "workablemail.com",
+    "linkedin.com", "indeed.com", "infojobs.net", "infoempleo.com",
+    "tecnoempleo.com", "jobtoday.com", "glassdoor.com", "getmanfred.com",
+    "recruitee.com", "recruitee-inbox.com", "ats.bizneo.com", "bizneo.com",
+    "career.datagroup.de", "softgarden.io", "jobgether.com", "match.jobgether.com",
+    "myworkdayjobs.com", "workday.com", "icims.com", "bamboohr.com", "breezy.hr",
+    "personio.de", "personio.com",
 }
 
 _NON_APPLICATION_SENDERS = (
@@ -376,8 +381,15 @@ def extract_jobs_from_gmail_alerts(service, max_age_days: int = 7) -> List[Dict]
         f"(from:(jobalerts-noreply@linkedin.com OR jobs-listings@linkedin.com OR infojobs.net OR glassdoor.com "
         f"OR indeed.com OR getmanfred.com OR tecnoempleo.com OR jobfluent.com OR welcometothejungle.com "
         f"OR wellfound.com OR joppy.me OR workable.com OR smartrecruiters.com OR myworkdayjobs.com "
-        f"OR personio.de OR personio.com OR recruitee.com) "
+        f"OR personio.de OR personio.com OR recruitee.com OR match.jobgether.com) "
+        f'OR (from:jobs-noreply@linkedin.com subject:("busca personal" OR "está buscando" OR "solicita ya" OR "is hiring" OR "new jobs similar" OR "similar to" OR "jobs for you")) '
+        f'OR (from:teamtailor-mail.com subject:("nuevas vacantes" OR "nueva vacante" OR "new jobs")) '
         f'OR subject:("job alert" OR "alerta de empleo" OR "nuevas ofertas" OR "jobs for you"))'
+    )
+    _ALERT_SKIP_SUBJECTS = (
+        "application was sent", "se ha enviado tu solicitud", "your application was viewed",
+        "fue vista por", "thank you for applying", "gracias por aplicar",
+        "we have received your application", "update on your application",
     )
     _ALERT_DOMAIN_RULES = (
         ("infojobs.net/", ("/of-i", "/empleo-", "/oferta"), "InfoJobs"),
@@ -405,6 +417,10 @@ def extract_jobs_from_gmail_alerts(service, max_age_days: int = 7) -> List[Dict]
         res = _execute_with_backoff(service.users().messages().list(userId="me", q=query, maxResults=30))
         for msg_meta in res.get("messages", []):
             msg = _execute_with_backoff(service.users().messages().get(userId="me", id=msg_meta["id"], format="full"))
+            hdrs = {h["name"].lower(): h["value"] for h in msg.get("payload", {}).get("headers", [])}
+            subj_low = (hdrs.get("subject") or "").lower()
+            if any(p in subj_low for p in _ALERT_SKIP_SUBJECTS):
+                continue
             internal_ts = int(msg.get("internalDate", "0")) / 1000.0
             date_iso = datetime.datetime.fromtimestamp(internal_ts, tz=datetime.timezone.utc).isoformat()[:10]
             html = extract_body_html(msg.get("payload", {}))
@@ -465,6 +481,12 @@ def extract_jobs_from_gmail_alerts(service, max_age_days: int = 7) -> List[Dict]
                     source = matched_source
                     # Preserve essential ID query params (e.g. Indeed ?jk=, Glassdoor ?jl=) while stripping tracking params
                     url = normalize_url(href) if source in ("Indeed", "Glassdoor") else href.split("?")[0]
+                    hint_blob = " ".join(lines_in_a)
+                    if (
+                        re.search(r"\b(?:h[íi]brid[oa]?|hybrid|semipresencial|presencial|on-?site)\b", hint_blob, re.IGNORECASE)
+                        and not re.search(r"\b(?:100\s*%\s*(?:remote|remoto|teletrabajo)|full(?:y)?\s+remote)\b", hint_blob, re.IGNORECASE)
+                    ):
+                        loc_str = hint_blob[:120]
                 if not is_relevant_title(title) or not is_valid_location(loc_str, location_desc, profile):
                     continue
                 if url not in found or (not found[url]["company"] and company):
@@ -598,31 +620,71 @@ def parse_application_email(subject: str, sender: str, snippet: str, body: str, 
     if "linkedin.com" in sender_low:
         portal = "LinkedIn"
         m_sent = re.search(r"application was sent to\s+(.+)$", clean_subj, re.IGNORECASE)
+        m_sent_es = re.search(r"se ha enviado tu solicitud a\s+(.+)$", clean_subj, re.IGNORECASE)
         m_to = re.search(r"application to\s+(.+?)\s+at\s+(.+)$", clean_subj, re.IGNORECASE)
+        m_to_es = re.search(r"tu solicitud para\s+(.+?)\s+en\s+(.+)$", clean_subj, re.IGNORECASE)
         m_viewed = re.search(r"application was viewed by\s+(.+)$", clean_subj, re.IGNORECASE)
+        m_viewed_es = re.search(r"(?:tu solicitud|tu candidatura).*?(?:fue vista|ha sido vista)\s+por\s+(.+)$", clean_subj, re.IGNORECASE)
 
         if m_to:
             role, company = m_to.group(1).strip(), m_to.group(2).strip()
+        elif m_to_es:
+            role, company = m_to_es.group(1).strip(), m_to_es.group(2).strip()
+            lang = "ES"
         elif m_sent:
             company = m_sent.group(1).strip()
             m_body_role = re.search(
-                r"application was sent to\s+" + re.escape(company) + r"\s+(.{3,120}?)\s+" + re.escape(company) + r"\s",
+                r"application was sent to\s+" + re.escape(company) + r"\.?\s+(.{2,120}?)\s+" + re.escape(company) + r"\s",
+                body, re.IGNORECASE | re.DOTALL,
+            )
+            if m_body_role:
+                role = " ".join(m_body_role.group(1).split())
+        elif m_sent_es:
+            company = m_sent_es.group(1).strip().rstrip(".")
+            lang = "ES"
+            m_body_role = re.search(
+                r"se ha enviado tu solicitud a\s+" + re.escape(company) + r"\.?\s+(.{2,120}?)\s+" + re.escape(company) + r"\s",
                 body, re.IGNORECASE | re.DOTALL,
             )
             if m_body_role:
                 role = " ".join(m_body_role.group(1).split())
         elif m_viewed:
             company = m_viewed.group(1).strip()
+        elif m_viewed_es:
+            company = m_viewed_es.group(1).strip().rstrip(".")
+            lang = "ES"
+        if company and (" - " in company or " | " in company):
+            base_c = re.split(r"\s+[-|]\s+", company, maxsplit=1)[0].strip()
+            if len(base_c) >= 3:
+                company = base_c
 
     elif "teamtailor" in sender_low:
         portal = "Teamtailor"
         lang = "ES"
-        m_comp = re.search(r"@([a-zA-Z0-9\-]+)\.teamtailor", sender)
-        if m_comp:
-            company = m_comp.group(1).replace("-", " ").title()
-        m_role = re.search(r"solicitud para\s+(.+)$", clean_subj, re.IGNORECASE)
+        sender_name = sender.split("<")[0].strip().strip('"')
+        # Prefer explicit company in "Recruiter Name - COMPANY" or clean sender display name over demo/staging subdomains
+        if " - " in sender_name:
+            cand_right = sender_name.rsplit(" - ", 1)[1].strip()
+            if cand_right and not any(k in cand_right.lower() for k in ("no-reply", "noreply", "teamtailor", "recruitment")):
+                company = cand_right
+        if not company and sender_name and not any(k in sender_name.lower() for k in ("no-reply", "noreply", "teamtailor")):
+            if not re.fullmatch(r"[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+\s+[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+", sender_name):
+                company = sender_name
+        if not company:
+            m_comp = re.search(r"@([a-zA-Z0-9\-]+)\.teamtailor", sender)
+            if m_comp:
+                slug_clean = re.sub(r"(?:-(?:demo|staging|sandbox|test))+$", "", m_comp.group(1), flags=re.IGNORECASE)
+                company = (slug_clean or m_comp.group(1)).replace("-", " ").title()
+        m_role = (
+            re.search(r"(?:solicitud|candidatura)\s+para\s+(?:el\s+puesto\s+de\s+)?(.+)$", clean_subj, re.IGNORECASE)
+            or re.search(
+                r"(?:para\s+el\s+puesto\s+de|para\s+la\s+vacante\s+de|para\s+la\s+oferta\s+de)\s+([^.!?\n]{3,90}?)(?:\s+en\s+breve|\s+en\s+|\s*[.!?\n])",
+                clean_body,
+                re.IGNORECASE,
+            )
+        )
         if m_role:
-            role = m_role.group(1).strip()
+            role = m_role.group(1).strip(" \"'*-–—:,.")
 
     else:
         sender_name = sender.split("<")[0].strip().strip('"')
@@ -675,6 +737,11 @@ def parse_application_email(subject: str, sender: str, snippet: str, body: str, 
                 )
                 or re.search(
                     r"(?:for|in)\s+(?:the|our)\s+([^.!?\n]{3,85}?)\s+(?:position|role)\b",
+                    clean_body,
+                    re.IGNORECASE,
+                )
+                or re.search(
+                    r"(?:para\s+el\s+puesto\s+de|para\s+la\s+vacante\s+de|para\s+la\s+oferta\s+de)\s+([^.!?\n]{3,85}?)(?:\s+en\s+breve|\s+en\s+|\s*[.!?\n])",
                     clean_body,
                     re.IGNORECASE,
                 )
@@ -1087,8 +1154,26 @@ def _header_matches_company(subj: str, sender: str, clean_name: str, norm_key: s
     email_addr = sender_low.split("<")[-1].rstrip(">")
     email_domain = email_addr.split("@")[-1] if "@" in email_addr else ""
     in_subject = bool(word_re.search(subj))
-    in_sender_name = bool(sender_norm and (sender_norm == norm_key or sender_norm.startswith(norm_key)))
-    in_sender_domain = bool(len(norm_key) >= 4 and norm_key in email_domain.replace("-", ""))
+    in_sender_name = bool(
+        sender_norm
+        and (sender_norm == norm_key or (len(norm_key) >= 6 and sender_norm.startswith(norm_key)))
+    )
+    is_non_company_dom = bool(
+        email_domain
+        and (
+            email_domain in _NON_COMPANY_EMAIL_DOMAINS
+            or any(email_domain.endswith("." + d) for d in _NON_COMPANY_EMAIL_DOMAINS)
+        )
+    )
+    in_sender_domain = False
+    if email_domain and not is_non_company_dom and len(norm_key) >= 4:
+        dom_parts = email_domain.split(".")
+        dom_root = dom_parts[-3] if len(dom_parts) >= 3 and dom_parts[-2] in ("co", "com", "org", "net") else (dom_parts[-2] if len(dom_parts) >= 2 else dom_parts[0])
+        dom_root_norm = re.sub(r"[^a-z0-9]", "", dom_root)
+        in_sender_domain = bool(
+            dom_root_norm == norm_key
+            or (len(norm_key) >= 6 and dom_root_norm.startswith(norm_key))
+        )
     return in_subject or in_sender_name or in_sender_domain
 
 

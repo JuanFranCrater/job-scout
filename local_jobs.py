@@ -614,6 +614,16 @@ def verify_local(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service, log=
             review_jobs_with_ai(verified, max_batches=2)
         except Exception as e:
             log(f"[Local][AI Review] skipped: {type(e).__name__}")
+    before_prune = len(verified)
+    verified = [
+        j for j in verified
+        if j.get("ai_ineligible")
+        or ((allow_freelance or not j.get("is_freelance", False)) and float(j.get("match_score", 0)) >= min_score)
+    ]
+    pruned = before_prune - len(verified)
+    if pruned:
+        stats["low"] = stats.get("low", 0) + pruned
+        stats["ok"] = max(0, stats["ok"] - pruned)
     log(f"[Local] Verify summary: {stats}")
     return verified
 

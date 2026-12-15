@@ -24,7 +24,8 @@ from taxonomy import is_tech_profile
 from utils import atomic_write_text, dedup_company_title, guess_language, load_json_safe, word_in
 
 HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
 }
 
@@ -78,10 +79,23 @@ SECTOR_RULES: List[Tuple[str, re.Pattern]] = [
 ]
 
 
-def _in_city(location: str, title: str, profile: Dict) -> bool:
+_DESC_LOCATION_CLAUSE_RE = re.compile(
+    r"(?:location\s*[:\-]|based\s+in|located\s+in|office\s+in|"
+    r"ubicaci[oó]n\s*[:\-]|(?:nuestra\s+)?sede\s+(?:de|en)|situad[oa]\s+en|ubicad[oa]\s+en|"
+    r"centro\s+de\s+trabajo\s+(?:en|de)|(?:por\s+la\s+)?zona\s+de|para\s+trabajar\s+en)\s+([^.\n;]{2,60})",
+    re.IGNORECASE,
+)
+
+
+def _in_city(location: str, title: str, profile: Dict, desc: str = "") -> bool:
     blocked = get_blocked_towns(profile)
     if blocked and any(word_in(b, f"{location or ''} {title or ''}") for b in blocked):
         return False
+    if blocked and desc:
+        for m in _DESC_LOCATION_CLAUSE_RE.finditer(desc[:1500]):
+            clause = m.group(1)
+            if any(word_in(b, clause) for b in blocked):
+                return False
     return location_matches_city(location, profile) or (not (location or "").strip() and location_matches_city(title, profile))
 
 
@@ -178,6 +192,21 @@ def search_linkedin_parttime(profile: Dict, log=print) -> List[Dict]:
     tech_candidate = is_tech_profile(profile)
     queries = _parttime_queries(profile)
     out: Dict[str, Dict] = {}
+    max_pages = LINKEDIN_MAX_PAGES
+    max_strikes = 3
+    try:
+        import search_jobs
+        if getattr(search_jobs, "_LINKEDIN_STOPPED", False):
+            stopped_at = float(getattr(search_jobs, "_LINKEDIN_STOPPED_AT", 0.0) or 0.0)
+            elapsed = time.time() - stopped_at if stopped_at else 999.0
+            if elapsed < 120.0:
+                log("[PartTime][LinkedIn] skipped (LinkedIn already rate-limited earlier in this run)")
+                return []
+            log("[PartTime][LinkedIn] main/local flow was rate-limited earlier; probing conservatively (1 page, 1 strike max)")
+            max_pages = 1
+            max_strikes = 1
+    except Exception:
+        pass
     strikes = 0
     rate_limited = False
 
@@ -186,7 +215,7 @@ def search_linkedin_parttime(profile: Dict, log=print) -> List[Dict]:
             if rate_limited:
                 break
             added = 0
-            for page in range(LINKEDIN_MAX_PAGES):
+            for page in range(max_pages):
                 params = dict(keywords=query, location=li_loc, f_TPR=LINKEDIN_TPR, start=page * 10)
                 r = None
                 for _ in range(2):
@@ -204,8 +233,8 @@ def search_linkedin_parttime(profile: Dict, log=print) -> List[Dict]:
                         strikes = 0
                         break
                     strikes += 1
-                    log(f"[PartTime][LinkedIn] rate limited (429) on q{qi} p{page} (strike {strikes}/3)")
-                    if strikes >= 3:
+                    log(f"[PartTime][LinkedIn] rate limited (429) on q{qi} p{page} (strike {strikes}/{max_strikes})")
+                    if strikes >= max_strikes:
                         rate_limited = True
                         break
                     time.sleep(25)
@@ -261,6 +290,8 @@ def search_linkedin_parttime(profile: Dict, log=print) -> List[Dict]:
         if det.get("company") and not job["company"]:
             job["company"] = det["company"]
         job["description"] = desc
+        if not _in_city(job["location"], job["title"], profile, desc):
+            continue
         if not PART_TIME_RE.search(f"{job['title']} {crit} {desc}"):
             continue
         job["language"] = guess_language(job["title"], desc)

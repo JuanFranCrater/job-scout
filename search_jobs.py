@@ -27,6 +27,7 @@ from defusedxml import ElementTree as ET
 
 from config import (
     ROOT,
+    _BARE_REMOTE_RE,
     build_remote_region_regex,
     get_linkedin_locations,
     get_max_age_days,
@@ -53,7 +54,8 @@ if TYPE_CHECKING:  # Playwright is only needed for the optional Spain browser bo
     from playwright.sync_api import Page
 
 _LINKEDIN_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9,es;q=0.8",
 }
 _LINKEDIN_MAX_STRIKES = 4  # cumulative; a successful request only decays the counter by one
@@ -62,8 +64,14 @@ _LINKEDIN_STOPPED = False
 _LINKEDIN_STOPPED_AT = 0.0
 _TECNO_BLOCKED = False
 
-PRODUCT_KEYWORDS = ["product owner", "product manager"]
+PRODUCT_KEYWORDS = ["product owner", "product manager", "ai product"]
 PRODUCT_TOO_SENIOR = ["senior", "sr.", "sr ", "staff", "principal", "lead", "head", "director", "global", "vp ", "chief", "group "]
+PRODUCT_EXEC_TITLES = ["director", "vp", "vice president", "head of", "chief", "cpo"]
+_US_ONLY_DESC_RE = re.compile(
+    r"\b(?:us\s+only|u\.s\.\s+only|united\s+states\s+only|us\s+residents?\s+only|"
+    r"us\s+citizens?\s+only|must\s+(?:be\s+(?:located|based|authorized\s+to\s+work)|reside)\s+in\s+the\s+(?:us|u\.s\.|united\s+states))\b",
+    re.IGNORECASE,
+)
 
 
 class _SkipSource(Exception):
@@ -143,6 +151,8 @@ def is_relevant_title(title: str) -> bool:
         return False
 
     if targ.get("exclude_senior_generic_product", False):
+        if any_word_in(PRODUCT_KEYWORDS, t) and any_word_in(PRODUCT_EXEC_TITLES, t):
+            return False
         if tags == ["Product"] and any_word_in(PRODUCT_KEYWORDS, t):
             if not any_word_in(("technical", "técnico", "tecnico", "ai", "ia"), t):
                 return not any_word_in([k.strip() for k in PRODUCT_TOO_SENIOR], t)
@@ -162,7 +172,7 @@ def _fetch_linkedin_html(session: requests.Session, url: str) -> str:
     if _LINKEDIN_STOPPED:
         return ""
     for attempt in range(2):
-        time.sleep(random.uniform(1.5, 3.0))
+        time.sleep(random.uniform(3.0, 5.5))
         r = session.get(url, headers=_LINKEDIN_HEADERS, timeout=(10, 20), allow_redirects=True)
         if not _is_linkedin_blocked(r):
             _LINKEDIN_STRIKES = max(0, _LINKEDIN_STRIKES - 1)
@@ -175,9 +185,11 @@ def _fetch_linkedin_html(session: requests.Session, url: str) -> str:
             print(f"[LinkedIn] persistent rate limiting ({reason}, strike {_LINKEDIN_STRIKES}/{_LINKEDIN_MAX_STRIKES}); stopping LinkedIn for this run (partial results kept)")
             return ""
         if attempt == 0:
-            print(f"[LinkedIn] rate-limited ({reason}, strike {_LINKEDIN_STRIKES}/{_LINKEDIN_MAX_STRIKES}); backing off 25s")
-            time.sleep(25)
+            backoff_s = 30 if _LINKEDIN_STRIKES <= 1 else 45
+            print(f"[LinkedIn] rate-limited ({reason}, strike {_LINKEDIN_STRIKES}/{_LINKEDIN_MAX_STRIKES}); backing off {backoff_s}s")
+            time.sleep(backoff_s)
         else:
+            print(f"[LinkedIn] still rate-limited ({reason}, strike {_LINKEDIN_STRIKES}/{_LINKEDIN_MAX_STRIKES}); skipping this location")
             raise RuntimeError(f"rate limit persists ({reason}); skipping this location")
     return ""
 
@@ -331,11 +343,35 @@ def _load_watchlist() -> Dict[str, List[str]]:
     return data if isinstance(data, dict) else {}
 
 
+def _fix_mojibake(text: str) -> str:
+    """Repairs UTF-8-decoded-as-Latin-1/cp1252 mojibake (e.g. 'â\x80\x99', 'â€™', 'Â\xa0') seen in feeds like RemoteOK."""
+    if not text or not any(tok in text for tok in ("â\x80", "â€", "Ã", "Â\xa0", "Â ", "\nÂ\n")):
+        return text
+    for enc in ("latin-1", "cp1252"):
+        try:
+            return text.encode(enc).decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+    # Fallback when text mixes mojibake with already-valid Unicode or stripped NBSPs (lone '\nÂ\n')
+    repls = (
+        ("â\x80\x99", "'"), ("â\x80\x98", "'"), ("â\x80\x9c", '"'), ("â\x80\x9d", '"'),
+        ("â\x80\x94", "—"), ("â\x80\x93", "–"), ("â\x80\xa2", "•"),
+        ("â€™", "'"), ("â€˜", "'"), ("â€œ", '"'), ("â€\x9d", '"'),
+        ("â€”", "—"), ("â€“", "–"), ("â€¢", "•"), ("Â\xa0", " "),
+    )
+    out = text
+    for bad, good in repls:
+        out = out.replace(bad, good)
+    return re.sub(r"(?:^|\n)Â[ \t]*(?=\n|$)", "\n", out)
+
+
 def _clean_html_desc(raw_desc: str) -> str:
     if not raw_desc:
         return ""
-    first = BeautifulSoup(str(raw_desc), "html.parser").get_text(separator="\n", strip=True)
-    return BeautifulSoup(first, "html.parser").get_text(separator="\n", strip=True)[:6000]
+    repaired = _fix_mojibake(str(raw_desc))
+    first = BeautifulSoup(repaired, "html.parser").get_text(separator="\n", strip=True)
+    cleaned = BeautifulSoup(first, "html.parser").get_text(separator="\n", strip=True)
+    return _fix_mojibake(cleaned)[:6000]
 
 
 _ATS_DISPLAY_NAMES = {
@@ -609,8 +645,17 @@ def search_ats_boards(max_age_days: int | None = None) -> List[Dict]:
                     api_comp_name = (data["jobs"][0].get("company_name") or "").strip()
             elif ats == "ashby":
                 items = [
-                    (j["title"], f'{j.get("location", "")} {"100% remote" if j.get("isRemote") else ""}'.strip(),
-                     j["jobUrl"], j.get("publishedAt", ""), j.get("descriptionPlain") or j.get("descriptionHtml", ""))
+                    (
+                        j["title"],
+                        (
+                            (j.get("location") or "").strip()
+                            if (not j.get("isRemote") or _BARE_REMOTE_RE.match((j.get("location") or "").strip()))
+                            else f'{(j.get("location") or "").strip()} 100% remote'.strip()
+                        ),
+                        j["jobUrl"],
+                        j.get("publishedAt", ""),
+                        j.get("descriptionPlain") or j.get("descriptionHtml", ""),
+                    )
                     for j in data.get("jobs", [])
                 ]
             elif ats == "workable":
@@ -629,15 +674,20 @@ def search_ats_boards(max_age_days: int | None = None) -> List[Dict]:
                     for j in data
                 ]
             comp_display = _ats_company_name(c, api_comp_name)
+            allows_us = bool(region_re.search("United States"))
             for title, loc, url, posted, raw_desc in items:
                 age = _age_days(posted) if posted else None
                 if age is None or age > max_age_days or not is_relevant_title(title):
                     continue
-                if not region_re.search(loc):
+                is_bare_rem = bool(loc and _BARE_REMOTE_RE.match(loc))
+                if not region_re.search(loc) and not is_bare_rem:
                     continue
                 desc_clean = _clean_html_desc(raw_desc)
+                if is_bare_rem and not allows_us and _US_ONLY_DESC_RE.search(desc_clean):
+                    continue
                 if is_valid_location(loc, desc_clean, profile):
-                    job = _job(title, comp_display, loc, url, ats.title(), "EN")
+                    loc_out = f"{loc} (100% remote)" if (is_bare_rem and "100%" not in loc.lower()) else loc
+                    job = _job(title, comp_display, loc_out, url, ats.title(), "EN")
                     job["date_hint"] = posted[:10]
                     if desc_clean:
                         job["description"] = desc_clean
@@ -904,7 +954,16 @@ def search_remote_feeds(max_age_days: int | None = None) -> List[Dict]:
                 loc_raw = ", ".join(loc_list) if loc_list else "Worldwide"
                 if not region_re.search(loc_raw):
                     continue
-                loc = f"{loc_raw} (100% remote)"
+                if len(loc_list) > 5:
+                    pref_country = ((profile.get("location") or {}).get("country") or "").strip().lower()
+                    preferred = [c for c in loc_list if c.lower() == pref_country]
+                    others = [c for c in loc_list if c.lower() != pref_country and region_re.search(c)]
+                    rest = [c for c in loc_list if c not in preferred and c not in others]
+                    head = (preferred + others + rest)[:3]
+                    loc_disp = f"{', '.join(head)} (+{len(loc_list) - len(head)} countries)"
+                else:
+                    loc_disp = loc_raw
+                loc = f"{loc_disp} (100% remote)"
                 desc_parts = []
                 min_s, max_s, curr = j.get("minSalary"), j.get("maxSalary"), (j.get("currency") or "").strip()
                 if min_s or max_s:
