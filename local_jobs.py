@@ -187,24 +187,33 @@ def search_linkedin_local(profile: Dict, log=print) -> List[Dict]:
     queries = _get_local_linkedin_queries(profile)
     out: Dict[str, Dict] = {}
     main_was_limited = bool(getattr(search_jobs, "_LINKEDIN_STOPPED", False))
+    main_429_count = int(getattr(search_jobs, "_LINKEDIN_429_COUNT", 0) or 0)
+    last_429_ts = max(
+        float(getattr(search_jobs, "_LINKEDIN_STOPPED_AT", 0.0) or 0.0),
+        float(getattr(search_jobs, "_LINKEDIN_LAST_429_AT", 0.0) or 0.0),
+    )
     max_429s = MAX_LINKEDIN_429S
     max_pages = MAX_PAGES_PER_QUERY
-    if main_was_limited:
-        stopped_at = float(getattr(search_jobs, "_LINKEDIN_STOPPED_AT", 0.0) or 0.0)
-        elapsed = time.time() - stopped_at if stopped_at else 999.0
-        if elapsed < 45.0:
-            wait_s = int(45.0 - elapsed) + 1
-            log(f"[Local][LinkedIn] cooling down {wait_s}s after main-flow rate limit before probing local jobs...")
+    if main_was_limited or main_429_count >= 4:
+        elapsed = time.time() - last_429_ts if last_429_ts else 999.0
+        cooldown_target = 60.0
+        if elapsed < cooldown_target:
+            wait_s = int(cooldown_target - elapsed) + 1
+            log(f"[Local][LinkedIn] cooling down {wait_s}s after main-flow rate limits ({main_429_count} hits) before probing local jobs...")
             time.sleep(wait_s)
-        else:
+        elif main_was_limited:
             log("[Local][LinkedIn] main flow was rate-limited earlier; probing local jobs conservatively (1 page/query, 2 strikes max)")
-        max_429s = 2
+        else:
+            log(f"[Local][LinkedIn] main flow saw {main_429_count} rate limits; probing local jobs conservatively (1 page/query, 3 strikes max)")
+        max_429s = 2 if main_was_limited else 3
         max_pages = 1
     total_429s = 0
     with requests.Session() as session:
         for city in cities:
             li_loc = ", ".join(filter(None, [city, country]))
             for qi, query in enumerate(queries, 1):
+                if qi > 1:
+                    time.sleep(random.uniform(3.0, 5.0) if (main_429_count >= 4 or total_429s > 0) else random.uniform(1.5, 2.5))
                 added = 0
                 retried_empty = False
                 for page in range(max_pages):
@@ -225,12 +234,13 @@ def search_linkedin_local(profile: Dict, log=print) -> List[Dict]:
                         if r.status_code != 429:
                             break
                         total_429s += 1
-                        log(f"[Local][LinkedIn] rate limited (429) on {city} q{qi} p{page}; backing off 25s (strike {total_429s}/{max_429s})")
                         if total_429s >= max_429s:
-                            log("[Local][LinkedIn] persistent rate limiting, stopping LinkedIn (partial results kept)")
+                            log(f"[Local][LinkedIn] rate limited (429) on {city} q{qi} p{page} (strike {total_429s}/{max_429s}); persistent rate limiting, stopping LinkedIn (partial results kept)")
                             search_jobs._LINKEDIN_STOPPED = True
                             search_jobs._LINKEDIN_STOPPED_AT = time.time()
+                            search_jobs._LINKEDIN_LAST_429_AT = search_jobs._LINKEDIN_STOPPED_AT
                             return list(out.values())
+                        log(f"[Local][LinkedIn] rate limited (429) on {city} q{qi} p{page}; backing off 25s (strike {total_429s}/{max_429s})")
                         time.sleep(25)
                     if r is None or r.status_code != 200:
                         break

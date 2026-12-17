@@ -1314,20 +1314,58 @@ def _iter_json_ld(data):
             yield from _iter_json_ld(data["@graph"])
 
 
+_CLOUDFLARE_CHALLENGE_MARKERS = (
+    "just a moment",
+    "cf-browser-verification",
+    "/cdn-cgi/challenge-platform",
+    "attention required! | cloudflare",
+    "verify you are human",
+    "checking your browser before accessing",
+)
+
+
+def _is_bot_challenge_page(final_url: str, status: Optional[int], html: str, description: str) -> bool:
+    """Detects Cloudflare or similar anti-bot challenge interstitials (never bypasses them)."""
+    u_low = (final_url or "").lower()
+    if "__cf_chl" in u_low or "/cdn-cgi/challenge" in u_low:
+        return True
+    h_head = (html or "")[:12000].lower()
+    has_marker = any(m in h_head for m in _CLOUDFLARE_CHALLENGE_MARKERS)
+    if has_marker and not description:
+        return True
+    if status in (403, 429, 503) and (not description or has_marker):
+        return True
+    return False
+
+
 def _verify_page(page, url: str, max_age_days: int = 7) -> Tuple[bool, Optional[str], str, str]:
     """Returns (ok, date_or_status, final_url, description).
     A status starting with "Error:" is a transient failure (timeout/network) and must not be cached as a verdict;
-    "Gone:" means the posting no longer exists (HTTP 404/410)."""
+    "Gone:" means the posting no longer exists (HTTP 404/410);
+    "Blocked:" means the target site served a bot-protection / Cloudflare challenge."""
     try:
         resp = page.goto(url, wait_until="domcontentloaded", timeout=20000)
         final_url = page.url
-        if resp is not None and resp.status in (404, 410):
-            return False, f"Gone: HTTP {resp.status}", final_url, ""
+        status = resp.status if resp is not None else None
+        if status in (404, 410):
+            return False, f"Gone: HTTP {status}", final_url, ""
 
         if any(agg in final_url.lower() for agg in AGGREGATOR_DOMAINS):
             return False, None, final_url, ""
 
-        html = page.content()
+        try:
+            html = page.content()
+        except Exception as e_content:
+            if "navigating" not in str(e_content).lower():
+                raise
+            try:
+                page.wait_for_load_state("load", timeout=5000)
+            except Exception:
+                pass
+            final_url = page.url
+            if any(agg in final_url.lower() for agg in AGGREGATOR_DOMAINS):
+                return False, None, final_url, ""
+            html = page.content()
         soup = BeautifulSoup(html, "html.parser")
 
         json_ld_items = []
@@ -1349,6 +1387,9 @@ def _verify_page(page, url: str, max_age_days: int = 7) -> Tuple[bool, Optional[
                 continue
 
         description = _extract_job_description(soup, json_ld_items)
+        if _is_bot_challenge_page(final_url, status, html, description):
+            return False, "Blocked: bot protection", final_url, ""
+
         ld_company = _extract_json_ld_company(json_ld_items)
         if ld_company:
             meta_entry = {"company": ld_company}
@@ -1360,7 +1401,9 @@ def _verify_page(page, url: str, max_age_days: int = 7) -> Tuple[bool, Optional[
 
         return True, "Unverified (Check ATS)", final_url, description
     except Exception as e:
-        return False, f"Error: {type(e).__name__}", url, ""
+        detail = str(e).splitlines()[0].strip()[:120] if str(e) else ""
+        msg = f"{type(e).__name__}: {detail}" if detail else type(e).__name__
+        return False, f"Error: {msg}", url, ""
 
 
 def verify_job_posting_with_playwright(url: str, max_age_days: int = 7, page=None) -> Tuple[bool, Optional[str], str, str]:

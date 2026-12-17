@@ -141,10 +141,14 @@ def remaining_daily_budget() -> int:
     return max(0, MAX_DAILY_REQUESTS - int(usage.get("requests", 0)))
 
 
+_PROMPT_VERSION = "v2"
+
+
 def _profile_hash(profile: Optional[Dict] = None) -> str:
-    """Fingerprint of the profile text sent to the model; cached verdicts are invalidated when it changes."""
+    """Fingerprint of the profile text and review prompt version; invalidates job verdicts when either changes."""
     p = profile or load_profile()
-    return hashlib.sha256(get_candidate_profile_text(p).encode("utf-8")).hexdigest()[:16]
+    payload = f"{_PROMPT_VERSION}\n{get_candidate_profile_text(p)}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def _load_cache(profile: Optional[Dict] = None) -> Dict[str, Dict]:
@@ -388,14 +392,14 @@ def build_job_review_prompt(items_payload: List[Dict], profile: Optional[Dict] =
         "Analyze each job posting below and return a JSON array of objects, one per input id, with EXACT keys:\n"
         '- "id": integer matching input id\n'
         '- "work_model": one of:\n'
-        '    "remote_eligible" (100% remote and eligible from the candidate\'s allowed remote regions)\n'
-        '    "local_city_ok" (Hybrid or On-site allowed by candidate rules in their target city)\n'
+        '    "remote_eligible" (100% remote and eligible from the candidate\'s allowed remote regions, with NO mandatory periodic onsite days in an unaccepted city)\n'
+        '    "local_city_ok" (Hybrid or On-site in the candidate\'s target city — check BOTH the location field and description; if location is the candidate\'s target city and the description does not place the office elsewhere, use "local_city_ok", NOT "hybrid_outside_city")\n'
         '    "remote_other_region" (Remote restricted to a country/region the candidate cannot work from)\n'
-        '    "hybrid_outside_city" (Hybrid in a city/town the candidate does not accept)\n'
+        '    "hybrid_outside_city" (Hybrid, or remote with mandatory onsite days such as 1-2 days/month, in a city/town the candidate does not accept)\n'
         '    "onsite_outside_city" (On-site in a city/town the candidate does not accept, or on-site when candidate only wants remote)\n'
         '    "unclear" (work model or region eligibility is genuinely ambiguous)\n'
         '- "is_freelance": boolean (true ONLY if freelance/autónomo/B2B contractor/C2C/1099)\n'
-        '- "language_ok": boolean (false if the role requires fluency in a language the candidate does NOT speak)\n'
+        '- "language_ok": boolean (false if the role requires a language the candidate does NOT speak, OR explicitly mandates a higher proficiency level such as C1/C2/Native than the candidate holds)\n'
         '- "ai_score": number 0.0 to 10.0 representing true fit for the candidate (be strict: <=2.5 if ineligible location or wrong language, '
         '7.5-9.5 for strong matches eligible under their rules)\n'
         '- "ai_summary": concise 1-sentence verdict (max 140 chars) highlighting work-model truth, stack fit, and any blocker.\n\n'
@@ -403,11 +407,46 @@ def build_job_review_prompt(items_payload: List[Dict], profile: Optional[Dict] =
     )
 
 
-def _smart_desc_excerpt(desc: str, max_chars: int = 2000) -> str:
-    """Keeps both the opening summary and the closing requirements/languages/location/salary block."""
+_EXCERPT_KEY_CLAUSE_RE = re.compile(
+    r"\b(?:hybrid|h[íi]brid[oa]|presencial(?:es)?|on-?site|remoto|remote|teletrabajo|"
+    r"ubicaci[oó]n|location|residencia|residir|office|oficina|horario|turno|"
+    r"ingl[eé]s|english|german|deutsch|french|fran[cç]ais|dutch|italian|polish|portugu[eé]s|"
+    r"c1|c2|b2|freelance|aut[oó]nomo|contractor|b2b|c2c|1099)\b|"
+    r"\d+\s*d[íi]as?\s+(?:al\s+mes|mes|a\s+la\s+semana|por\s+semana|presenciales|en\s+oficina)",
+    re.IGNORECASE,
+)
+
+
+def _smart_desc_excerpt(desc: str, max_chars: int = 2600) -> str:
+    """Keeps the opening summary, key middle eligibility clauses (work model/location/hours/languages), and closing block."""
     text = (desc or "").strip()
     if len(text) <= max_chars:
         return text
+    head_len = int(max_chars * 0.42)
+    tail_len = int(max_chars * 0.34)
+    mid_budget = max_chars - head_len - tail_len - 24
+    middle = text[head_len : len(text) - tail_len]
+    mid_lines: List[str] = []
+    seen_low = set()
+    used = 0
+    for raw_line in middle.splitlines():
+        ln = " ".join(raw_line.split()).strip()
+        if not ln or len(ln) < 4:
+            continue
+        if not _EXCERPT_KEY_CLAUSE_RE.search(ln):
+            continue
+        low = ln.lower()
+        if low in seen_low:
+            continue
+        seen_low.add(low)
+        snippet = ln[:160]
+        if used + len(snippet) + 1 > mid_budget:
+            break
+        mid_lines.append(snippet)
+        used += len(snippet) + 1
+    if mid_lines:
+        mid_block = "\n".join(mid_lines)
+        return f"{text[:head_len]}\n[...]\n{mid_block}\n[...]\n{text[-tail_len:]}"
     head = int(max_chars * 0.55)
     tail = max_chars - head - 7
     return f"{text[:head]}\n[...]\n{text[-tail:]}"
@@ -467,7 +506,7 @@ def review_jobs_with_ai(jobs: List[Dict], max_batches: int = 8) -> int:
                 "title": j.get("title", ""),
                 "location": j.get("location", ""),
                 "source": j.get("source", ""),
-                "description": _smart_desc_excerpt(j.get("description") or "", max_chars=2000),
+                "description": _smart_desc_excerpt(j.get("description") or "", max_chars=2600),
             })
 
         prompt = build_job_review_prompt(items_payload, profile)

@@ -42,6 +42,7 @@ from taxonomy import is_tech_profile
 from utils import age_days as _age_days
 from utils import (
     any_word_in,
+    fix_mojibake as _fix_mojibake,
     load_json_safe,
     parse_workday_posted_on,
     parse_workday_spec,
@@ -60,6 +61,8 @@ _LINKEDIN_HEADERS = {
 }
 _LINKEDIN_MAX_STRIKES = 4  # cumulative; a successful request only decays the counter by one
 _LINKEDIN_STRIKES = 0
+_LINKEDIN_429_COUNT = 0
+_LINKEDIN_LAST_429_AT = 0.0
 _LINKEDIN_STOPPED = False
 _LINKEDIN_STOPPED_AT = 0.0
 _TECNO_BLOCKED = False
@@ -168,16 +171,19 @@ def _is_linkedin_blocked(resp: requests.Response) -> bool:
 
 def _fetch_linkedin_html(session: requests.Session, url: str) -> str:
     """Fetches LinkedIn public job search HTML over HTTP with rate-limit backoff and circuit breaker."""
-    global _LINKEDIN_STRIKES, _LINKEDIN_STOPPED, _LINKEDIN_STOPPED_AT
+    global _LINKEDIN_STRIKES, _LINKEDIN_429_COUNT, _LINKEDIN_LAST_429_AT, _LINKEDIN_STOPPED, _LINKEDIN_STOPPED_AT
     if _LINKEDIN_STOPPED:
         return ""
     for attempt in range(2):
-        time.sleep(random.uniform(3.0, 5.5))
+        delay = random.uniform(4.5, 7.5) if _LINKEDIN_429_COUNT >= 3 else random.uniform(3.0, 5.5)
+        time.sleep(delay)
         r = session.get(url, headers=_LINKEDIN_HEADERS, timeout=(10, 20), allow_redirects=True)
         if not _is_linkedin_blocked(r):
             _LINKEDIN_STRIKES = max(0, _LINKEDIN_STRIKES - 1)
             return r.text if r.status_code == 200 else ""
         _LINKEDIN_STRIKES += 1
+        _LINKEDIN_429_COUNT += 1
+        _LINKEDIN_LAST_429_AT = time.time()
         reason = f"HTTP {r.status_code}" if r.status_code in (429, 999) else "login/authwall"
         if _LINKEDIN_STRIKES >= _LINKEDIN_MAX_STRIKES:
             _LINKEDIN_STOPPED = True
@@ -190,7 +196,7 @@ def _fetch_linkedin_html(session: requests.Session, url: str) -> str:
             time.sleep(backoff_s)
         else:
             print(f"[LinkedIn] still rate-limited ({reason}, strike {_LINKEDIN_STRIKES}/{_LINKEDIN_MAX_STRIKES}); skipping this location")
-            raise RuntimeError(f"rate limit persists ({reason}); skipping this location")
+            return ""
     return ""
 
 
@@ -341,28 +347,6 @@ def _search_manfred(page: Page, lang: str = "ES") -> List[Dict]:
 def _load_watchlist() -> Dict[str, List[str]]:
     data = load_json_safe(ROOT / "ats_watchlist.json", {}, use_backup=False)
     return data if isinstance(data, dict) else {}
-
-
-def _fix_mojibake(text: str) -> str:
-    """Repairs UTF-8-decoded-as-Latin-1/cp1252 mojibake (e.g. 'â\x80\x99', 'â€™', 'Â\xa0') seen in feeds like RemoteOK."""
-    if not text or not any(tok in text for tok in ("â\x80", "â€", "Ã", "Â\xa0", "Â ", "\nÂ\n")):
-        return text
-    for enc in ("latin-1", "cp1252"):
-        try:
-            return text.encode(enc).decode("utf-8")
-        except (UnicodeEncodeError, UnicodeDecodeError):
-            continue
-    # Fallback when text mixes mojibake with already-valid Unicode or stripped NBSPs (lone '\nÂ\n')
-    repls = (
-        ("â\x80\x99", "'"), ("â\x80\x98", "'"), ("â\x80\x9c", '"'), ("â\x80\x9d", '"'),
-        ("â\x80\x94", "—"), ("â\x80\x93", "–"), ("â\x80\xa2", "•"),
-        ("â€™", "'"), ("â€˜", "'"), ("â€œ", '"'), ("â€\x9d", '"'),
-        ("â€”", "—"), ("â€“", "–"), ("â€¢", "•"), ("Â\xa0", " "),
-    )
-    out = text
-    for bad, good in repls:
-        out = out.replace(bad, good)
-    return re.sub(r"(?:^|\n)Â[ \t]*(?=\n|$)", "\n", out)
 
 
 def _clean_html_desc(raw_desc: str) -> str:

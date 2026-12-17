@@ -29,10 +29,12 @@ from job_scout import (
 )
 from taxonomy import annotate, is_tech_profile
 from utils import (
+    _dedup_company_norm,
     age_days as _age_days,
     any_word_in,
     atomic_write_json,
     dedup_company_title,
+    fix_mojibake,
     guess_language,
     load_json_safe,
     normalize_url,
@@ -534,6 +536,17 @@ def _resolve_linkedin_company(url: str) -> str:
         return ""
 
 
+def _stale_job_key(company: str, title: str) -> Optional[Tuple[str, str]]:
+    ck = _dedup_company_norm(company or "")
+    tk = re.sub(r"\W+", "", (title or "").lower())
+    return (ck, tk) if (ck and tk) else None
+
+
+def _is_cloudflare_url(url: str) -> bool:
+    u = (url or "").lower()
+    return "__cf_chl" in u or "/cdn-cgi/challenge" in u
+
+
 def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> List[Dict]:
     from playwright.sync_api import sync_playwright
 
@@ -546,8 +559,9 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
     today_iso = datetime.date.today().isoformat()
 
     seen_urls_in_batch = set()
+    rejected_stale_keys = set()
     total = len(jobs)
-    stats = {"dup": 0, "tracker": 0, "gmail": 0, "fwt2": 0, "stale": 0, "err": 0, "lang": 0, "low": 0, "ok": 0}
+    stats = {"dup": 0, "tracker": 0, "gmail": 0, "fwt2": 0, "stale": 0, "blocked": 0, "err": 0, "lang": 0, "low": 0, "ok": 0}
     print(f"[Verify] Starting verification of {total} candidate postings...")
 
     pw_ctx = None
@@ -588,13 +602,36 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 print(f"    -> skipped: Gmail double-check found recent application email for {company}")
                 stats["gmail"] += 1
                 continue
+            skey = _stale_job_key(company, job.get("title", "")) if company else None
+            if skey and skey in rejected_stale_keys:
+                print("    -> skipped: same company/title already rejected as stale")
+                stats["stale"] += 1
+                continue
 
             cached = seen_cache.get(url)
-            use_cache = cached is not None and (not cached.get("ok") or bool(company or ("company" in cached)))
+            cached_poisoned = bool(
+                cached
+                and cached.get("ok")
+                and (
+                    _is_cloudflare_url(cached.get("final_url", ""))
+                    or (not cached.get("description") and not cached.get("company") and not company)
+                )
+            )
+            use_cache = cached is not None and not cached_poisoned and (not cached.get("ok") or bool(company or ("company" in cached)))
             if use_cache:
                 if not cached.get("ok"):
-                    print("    -> skipped: previously rejected (cache)")
-                    stats["stale"] += 1
+                    c_dp = str(cached.get("date_posted", ""))
+                    if c_dp.startswith("Blocked:"):
+                        print("    -> skipped: previously blocked by bot protection (cache)")
+                        stats["blocked"] += 1
+                    else:
+                        c_age = _age_days(c_dp)
+                        if (c_age is not None and c_age > max_age_days) or c_dp.startswith("Gone:"):
+                            rk = _stale_job_key(company or cached.get("company", ""), job.get("title", ""))
+                            if rk:
+                                rejected_stale_keys.add(rk)
+                        print("    -> skipped: previously rejected (cache)")
+                        stats["stale"] += 1
                     continue
                 ok = True
                 date_posted = cached.get("date_posted", "Unverified (Check ATS)")
@@ -650,17 +687,39 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                             "company": job.get("company", ""),
                         }
             if not ok:
-                if str(date_posted).startswith("Error:"):
+                dp_str = str(date_posted or "")
+                if dp_str.startswith("Error:"):
                     print(f"    -> rejected: transient fetch error ({date_posted})")
                     stats["err"] += 1
+                elif dp_str.startswith("Blocked:"):
+                    print("    -> rejected: blocked by bot protection (Cloudflare)")
+                    stats["blocked"] += 1
                 else:
+                    r_age = _age_days(dp_str)
+                    if (r_age is not None and r_age > max_age_days) or dp_str.startswith("Gone:"):
+                        rk = _stale_job_key(company or job.get("company", ""), job.get("title", ""))
+                        if rk:
+                            rejected_stale_keys.add(rk)
                     print(f"    -> rejected: stale (>{max_age_days}d), aggregator or unreachable")
                     stats["stale"] += 1
                 continue
             posted_age = _age_days(date_posted)
             if posted_age is not None and posted_age > max_age_days:
+                rk = _stale_job_key(company or job.get("company", ""), job.get("title", ""))
+                if rk:
+                    rejected_stale_keys.add(rk)
                 print(f"    -> rejected: stale posting ({date_posted}, >{max_age_days}d)")
                 stats["stale"] += 1
+                continue
+
+            if _is_cloudflare_url(final_url) or _is_cloudflare_url(url):
+                seen_cache[url] = {
+                    "seen_at": today_iso, "ok": False,
+                    "date_posted": "Blocked: bot protection", "final_url": final_url, "description": "",
+                    "company": job.get("company", ""),
+                }
+                print("    -> rejected: blocked by bot protection (Cloudflare)")
+                stats["blocked"] += 1
                 continue
 
             # If company was unknown initially and recovered from cache/LinkedIn/JSON-LD, enforce tracker & Gmail checks now
@@ -674,6 +733,21 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                     print(f"    -> skipped: Gmail double-check found recent application email for {company}")
                     stats["gmail"] += 1
                     continue
+                skey = _stale_job_key(company, job.get("title", ""))
+                if skey and skey in rejected_stale_keys:
+                    print("    -> skipped: same company/title already rejected as stale")
+                    stats["stale"] += 1
+                    continue
+
+            if not (description or job.get("description")) and not (company or job.get("company")):
+                seen_cache[url] = {
+                    "seen_at": today_iso, "ok": False,
+                    "date_posted": "Blocked: empty posting", "final_url": final_url, "description": "",
+                    "company": "",
+                }
+                print("    -> rejected: empty posting (missing company and description)")
+                stats["blocked"] += 1
+                continue
 
             # Guard against LinkedIn f_WT=2 false-positives (on-site/hybrid jobs in another city mixed into remote search)
             if job.get("linkedin_wt_remote"):
@@ -729,11 +803,12 @@ def verify_jobs(jobs: List[Dict], tracker: Dict[str, Dict], gmail_service) -> Li
                 if genuinely_remote and "remote" not in (job.get("location") or "").lower():
                     job["location"] = f"{job['location']} (remote)"
 
+            clean_desc = fix_mojibake(description or job.get("description", ""))
             job.update(
                 date_posted=date_posted,
                 final_url=final_url,
-                salary=_salary(f"{job['location']} {description}"),
-                description=description or job.get("description", ""),
+                salary=_salary(f"{job['location']} {clean_desc}"),
+                description=clean_desc,
             )
             annotate(job, tech=is_tech_profile(profile))
             if (profile.get("targeting") or {}).get("exclude_senior_generic_product", False):

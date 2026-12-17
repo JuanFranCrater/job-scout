@@ -80,9 +80,11 @@ SECTOR_RULES: List[Tuple[str, re.Pattern]] = [
 
 
 _DESC_LOCATION_CLAUSE_RE = re.compile(
-    r"(?:location\s*[:\-]|based\s+in|located\s+in|office\s+in|"
+    r"(?:location\s*[:\-]|based\s+(?:in|at)|located\s+in|office\s+in|airport\s+(?:in|of)|work\s+in|"
     r"ubicaci[oó]n\s*[:\-]|(?:nuestra\s+)?sede\s+(?:de|en)|situad[oa]\s+en|ubicad[oa]\s+en|"
-    r"centro\s+de\s+trabajo\s+(?:en|de)|(?:por\s+la\s+)?zona\s+de|para\s+trabajar\s+en)\s+([^.\n;]{2,60})",
+    r"centro\s+de\s+trabajo\s+(?:en|de)|(?:por\s+la\s+)?zona\s+de|para\s+trabajar\s+en|"
+    r"incorporar(?:se|te)?\s+en(?:\s+el|\s+la)?|aeropuerto\s+de|oficinas?\s+(?:de|en)|"
+    r"puesto\s+(?:de\s+trabajo\s+)?en|tienda\s+(?:de|en))\s+([^.\n;]{2,60})",
     re.IGNORECASE,
 )
 
@@ -111,7 +113,15 @@ def _age_days(iso: str) -> Optional[int]:
         return None
 
 
+_ARCADE_SLOT_RE = re.compile(
+    r"m[aá]quinas?\s+recreativas?|tragaperras|sal[oó]n\s+de\s+juego|slot\s+machines?|arcade\s+machines?",
+    re.IGNORECASE,
+)
+
+
 def _classify_sector(title: str, desc: str = "") -> str:
+    if _ARCADE_SLOT_RE.search(f"{title or ''} {(desc or '')[:500]}"):
+        return "Other"
     for sector, rx in SECTOR_RULES:
         if rx.search(title or ""):
             return sector

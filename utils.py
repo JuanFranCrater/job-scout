@@ -354,3 +354,25 @@ def normalize_url(url: str) -> str:
     ]
     path = parts.path.rstrip("/") or "/"
     return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), path, urlencode(sorted(query)), ""))
+
+
+def fix_mojibake(text: str) -> str:
+    """Repairs UTF-8-decoded-as-Latin-1/cp1252 mojibake (e.g. 'â\\x80\\x99', 'â€™', 'Â\\xa0') seen in feeds like RemoteOK."""
+    if not text or not any(tok in text for tok in ("â\x80", "â€", "Ã", "Â\xa0", "Â ", "\nÂ\n")):
+        return text
+    for enc in ("latin-1", "cp1252"):
+        try:
+            return text.encode(enc).decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            continue
+    # Fallback when text mixes mojibake with already-valid Unicode or stripped NBSPs (lone '\nÂ\n')
+    repls = (
+        ("â\x80\x99", "'"), ("â\x80\x98", "'"), ("â\x80\x9c", '"'), ("â\x80\x9d", '"'),
+        ("â\x80\x94", "—"), ("â\x80\x93", "–"), ("â\x80\xa2", "•"),
+        ("â€™", "'"), ("â€˜", "'"), ("â€œ", '"'), ("â€\x9d", '"'),
+        ("â€”", "—"), ("â€“", "–"), ("â€¢", "•"), ("Â\xa0", " "),
+    )
+    out = text
+    for bad, good in repls:
+        out = out.replace(bad, good)
+    return re.sub(r"(?:^|\n)Â[ \t]*(?=\n|$)", "\n", out)
